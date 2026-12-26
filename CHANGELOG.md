@@ -2,6 +2,20 @@
 
 All notable changes to prism-sync are recorded here.
 
+## [0.17.0] - 2026-12-26
+
+### Fixed
+
+- Devices could show “Connected” but stop receiving updates after a signing key changed. Update all paired devices. Missed changes may arrive on the next sync.
+- Rotating the signing key twice could leave a device unable to sync until Prism restarted.
+- On some networks, Prism could send changes but miss incoming updates when the first network address didn’t respond. We saw this on Windows.
+- New devices now wait up to five minutes for pairing, unless the relay session expires sooner. Cancelling stops the old attempt.
+
+### Relay
+
+- Raise the default pairing payload limit from 256 KiB to 1 MiB. A group adding its fifth device could exceed the old limit.
+- Preserve pairing retries when enforcing resource limits. Bound the work queued for verification and activity updates.
+
 ## [0.16.0] - 2026-11-14
 
 Sync snapshot for Prism 0.16.0. The app retains its tested client pin at
