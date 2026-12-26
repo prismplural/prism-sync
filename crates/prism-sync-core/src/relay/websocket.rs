@@ -1,12 +1,17 @@
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{select_ok, BoxFuture};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use rand::Rng;
+use tokio::net::TcpStream as AsyncTcpStream;
 use tokio::sync::broadcast;
 use tokio::time;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::Error as TungsteniteError;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
@@ -22,9 +27,67 @@ const MAX_RECONNECT_DELAY_SECS: u64 = 30;
 const PING_INTERVAL_SECS: u64 = 30;
 
 const HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 
 /// Allows one missed Pong before retiring a half-open connection.
 const RECEIVE_DEADLINE_SECS: u64 = 70;
+
+/// Keep DNS order within each family. A black-holed first address must not
+/// consume the entire handshake deadline before we try the other family.
+async fn connect_addresses<T, F>(
+    addresses: impl Iterator<Item = SocketAddr>,
+    dial: impl Fn(Vec<SocketAddr>) -> F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    let mut addresses = addresses.peekable();
+    let prefer_v6 = addresses
+        .peek()
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no WebSocket addresses resolved")
+        })?
+        .is_ipv6();
+    let (preferred, alternate): (Vec<_>, Vec<_>) =
+        addresses.partition(|addr| addr.is_ipv6() == prefer_v6);
+    let first = dial(preferred);
+    if alternate.is_empty() {
+        return first.await;
+    }
+
+    tokio::pin!(first);
+    match time::timeout(FAMILY_FALLBACK_DELAY, &mut first).await {
+        Ok(Ok(socket)) => Ok(socket),
+        Ok(Err(_)) => dial(alternate).await,
+        Err(_) => {
+            // Keep the first attempt alive. A fast failure on either side
+            // must not cancel the other. Dropping the loser closes its socket.
+            let second = dial(alternate);
+            tokio::pin!(second);
+            select_ok([first, second]).await.map(|(socket, _)| socket)
+        }
+    }
+}
+
+async fn connect_tcp(uri: &Uri) -> io::Result<AsyncTcpStream> {
+    let default_port = match uri.scheme_str() {
+        Some("ws") => 80,
+        Some("wss") => 443,
+        _ => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported WebSocket scheme"))
+        }
+    };
+    let host = uri
+        .host()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing WebSocket host"))?;
+    // URI hosts include brackets around IPv6 literals. lookup_host takes a bare host.
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let addresses = tokio::net::lookup_host((host, uri.port_u16().unwrap_or(default_port))).await?;
+    connect_addresses(addresses, |family| async move {
+        AsyncTcpStream::connect(family.as_slice()).await
+    })
+    .await
+}
 
 #[derive(Clone, Copy)]
 struct WebSocketTiming {
@@ -362,12 +425,14 @@ impl WebSocketClient {
 
         let safe_url = redact_url(ws_url);
         info!("[prism_ws] TCP/TLS connecting to {safe_url}");
-        let connect_result =
-            time::timeout(timing.handshake_timeout, tokio_tungstenite::connect_async(request))
-                .await
-                .map_err(|_| {
-                    WebSocketRunError::Other("WS handshake deadline exceeded".to_string())
-                })?;
+        let connect_result = time::timeout(timing.handshake_timeout, async {
+            let socket = connect_tcp(request.uri()).await?;
+            // Only the winning TCP socket gets the upgrade. Preserve the original
+            // request for TLS hostname verification, Host and Authorization.
+            tokio_tungstenite::client_async_tls(request, socket).await
+        })
+        .await
+        .map_err(|_| WebSocketRunError::Other("WS handshake deadline exceeded".to_string()))?;
         let (ws_stream, _response) = match connect_result {
             Ok(result) => result,
             Err(e) => {
@@ -671,6 +736,103 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    const V4: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 80);
+    const V6: SocketAddr = SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 80);
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_first_family_falls_back_in_both_directions() {
+        for (stalled, working) in [(V6, V4), (V4, V6)] {
+            let start = time::Instant::now();
+            let race = connect_addresses([stalled, working].into_iter(), |family| async move {
+                if family[0] == stalled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(family[0])
+            });
+            let winner = time::timeout(Duration::from_secs(1), race).await.unwrap().unwrap();
+            assert_eq!(winner, working);
+            assert_eq!(start.elapsed(), FAMILY_FALLBACK_DELAY);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_success_does_not_dial_the_alternate_family() {
+        let mut other_v6 = V6;
+        other_v6.set_port(81);
+        let result = connect_addresses([V6, V4, other_v6].into_iter(), |family| {
+            assert_eq!(family, [V6, other_v6]);
+            std::future::ready(Ok(()))
+        })
+        .await;
+        result.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_failure_skips_the_fallback_delay() {
+        let start = time::Instant::now();
+        let result = connect_addresses([V6, V4].into_iter(), |family| async move {
+            if family[0] == V6 {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(family[0])
+        })
+        .await;
+        assert_eq!(result.unwrap(), V4);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_alternate_does_not_cancel_slow_preferred_socket() {
+        let attempted = AtomicUsize::new(0);
+        let result = connect_addresses([V6, V4].into_iter(), |family| {
+            attempted.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if family[0] == V4 {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                time::sleep(FAMILY_FALLBACK_DELAY * 2).await;
+                Ok(family[0])
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), V6);
+        assert_eq!(attempted.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_stalled_attempts_share_one_deadline_and_are_dropped() {
+        let marker = Arc::new(());
+        let race = connect_addresses([V4, V6].into_iter(), |_| {
+            let guard = Arc::clone(&marker);
+            async move {
+                let _guard = guard;
+                std::future::pending::<io::Result<()>>().await
+            }
+        });
+        let start = time::Instant::now();
+        let deadline = WebSocketTiming::production().handshake_timeout;
+        assert!(time::timeout(deadline, race).await.is_err());
+        assert_eq!(start.elapsed(), deadline);
+        assert_eq!(Arc::strong_count(&marker), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_or_failed_resolution_never_returns_a_socket() {
+        for addresses in [vec![], vec![V4], vec![V6], vec![V4, V6]] {
+            let expected = if addresses.is_empty() {
+                io::ErrorKind::AddrNotAvailable
+            } else {
+                io::ErrorKind::ConnectionRefused
+            };
+            let result = connect_addresses(addresses.into_iter(), |family| async move {
+                assert!(!family.is_empty());
+                Err::<(), _>(io::ErrorKind::ConnectionRefused.into())
+            })
+            .await;
+            assert_eq!(result.unwrap_err().kind(), expected);
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum StubAction {
