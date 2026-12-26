@@ -258,6 +258,9 @@ pub struct PrismSyncHandle {
     backoff_handle: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>>,
     /// In-progress joiner ceremony state (relay-based PQ pairing).
     joiner_ceremony: std::sync::Mutex<Option<JoinerCeremony>>,
+    /// The running [`get_joiner_sas`] wait, which holds the ceremony outside its
+    /// slot. Lock this before `joiner_ceremony`.
+    joiner_wait: std::sync::Mutex<Option<Arc<JoinerWait>>>,
     /// In-progress initiator ceremony state (relay-based PQ pairing).
     initiator_ceremony: std::sync::Mutex<Option<InitiatorCeremony>>,
     initiator_attempt:
@@ -283,6 +286,12 @@ pub struct PrismSyncHandle {
     /// record the relay's session id without holding the ceremony lock, and so a
     /// cancellation can read it without waiting on the same mutex.
     active_upload: Arc<std::sync::Mutex<Option<ActiveUpload>>>,
+}
+
+/// Lets a cancellation reach a joiner that is waiting for its code to be used.
+struct JoinerWait {
+    rendezvous_id: String,
+    cancellation: prism_sync_core::snapshot_upload::SnapshotUploadCancellation,
 }
 
 impl std::fmt::Debug for PrismSyncHandle {
@@ -1663,6 +1672,7 @@ pub fn create_prism_sync(
         notification_handle: std::sync::Mutex::new(None),
         backoff_handle: Arc::new(std::sync::Mutex::new(None)),
         joiner_ceremony: std::sync::Mutex::new(None),
+        joiner_wait: std::sync::Mutex::new(None),
         initiator_ceremony: std::sync::Mutex::new(None),
         initiator_attempt: std::sync::Mutex::new(None),
         initiator_verified: Arc::new(std::sync::Mutex::new(None)),
@@ -5153,12 +5163,15 @@ pub async fn start_joiner_ceremony(handle: &PrismSyncHandle) -> Result<String, S
 
     let device_id = ceremony.device_id().to_string();
 
-    // Store ceremony state for later use
-    handle
-        .joiner_ceremony
-        .lock()
-        .map_err(|e| format!("failed to lock joiner_ceremony: {e}"))?
-        .replace(ceremony);
+    // Store ceremony state for later use. A wait left from an earlier code must
+    // not put its own ceremony back over this one.
+    {
+        let mut wait = lock_or_recover(&handle.joiner_wait);
+        if let Some(previous) = wait.take() {
+            previous.cancellation.cancel();
+        }
+        lock_or_recover(&handle.joiner_ceremony).replace(ceremony);
+    }
 
     let result = serde_json::json!({
         "token_bytes": token.to_bytes(),
@@ -5199,8 +5212,15 @@ pub async fn cancel_pairing_ceremony(handle: &PrismSyncHandle) -> Result<(), Str
         if let Some(slot) = pending {
             ids.push(slot.ceremony.rendezvous_id_hex());
         }
-        if let Some(ceremony) = lock_or_recover(&handle.joiner_ceremony).take() {
-            ids.push(ceremony.rendezvous_id_hex());
+        {
+            let mut wait = lock_or_recover(&handle.joiner_wait);
+            if let Some(wait) = wait.take() {
+                wait.cancellation.cancel();
+                ids.push(wait.rendezvous_id.clone());
+            }
+            if let Some(ceremony) = lock_or_recover(&handle.joiner_ceremony).take() {
+                ids.push(ceremony.rendezvous_id_hex());
+            }
         }
         if let Some(ceremony) = lock_or_recover(&handle.initiator_ceremony).take() {
             ids.push(ceremony.rendezvous_id_hex());
@@ -5344,36 +5364,50 @@ pub async fn get_joiner_sas(handle: &PrismSyncHandle) -> Result<String, String> 
     let pairing_relay = build_pairing_relay(handle)?;
 
     // Take the ceremony out so we can mutate it (process_pairing_init requires &mut self)
-    let mut ceremony = handle
-        .joiner_ceremony
-        .lock()
-        .map_err(|e| format!("failed to lock joiner_ceremony: {e}"))?
-        .take()
-        .ok_or_else(|| {
+    let (mut ceremony, wait) = {
+        let mut current = lock_or_recover(&handle.joiner_wait);
+        let ceremony = lock_or_recover(&handle.joiner_ceremony).take().ok_or_else(|| {
             "no joiner ceremony in progress — call start_joiner_ceremony first".to_string()
         })?;
+        let wait = Arc::new(JoinerWait {
+            rendezvous_id: ceremony.rendezvous_id_hex(),
+            cancellation: Default::default(),
+        });
+        current.replace(Arc::clone(&wait));
+        (ceremony, wait)
+    };
 
     // Poll for the PairingInit slot
     use prism_sync_core::relay::PairingSlot;
-    let rendezvous_hex = ceremony.rendezvous_id_hex();
-    let init_bytes = poll_pairing_slot(&pairing_relay, &rendezvous_hex, PairingSlot::Init)
-        .await
-        .map_err(|e| format!("failed waiting for PairingInit: {e}"))?;
+    let polled = tokio::select! {
+        biased;
+        _ = wait.cancellation.cancelled() => Err("pairing attempt cancelled".to_string()),
+        polled = poll_pairing_slot(&pairing_relay, &wait.rendezvous_id, PairingSlot::Init) => {
+            polled.map_err(|e| format!("failed waiting for PairingInit: {e}"))
+        }
+    };
 
     // Process the init to derive SAS
-    let sas = match ceremony.process_pairing_init(&init_bytes) {
+    let processed = polled.map(|init_bytes| ceremony.process_pairing_init(&init_bytes));
+
+    // Put the ceremony back, unless this wait was cancelled or replaced
+    {
+        let mut current = lock_or_recover(&handle.joiner_wait);
+        if !current.as_ref().is_some_and(|owner| Arc::ptr_eq(owner, &wait)) {
+            return Err("pairing attempt cancelled".into());
+        }
+        current.take();
+        if matches!(processed, Ok(Ok(_))) {
+            lock_or_recover(&handle.joiner_ceremony).replace(ceremony);
+        }
+    }
+
+    let sas = match processed? {
         Ok(sas) => sas,
         Err(error) => {
             return Err(encode_handle_core_error(handle, "process_pairing_init", error).await);
         }
     };
-
-    // Put ceremony back
-    handle
-        .joiner_ceremony
-        .lock()
-        .map_err(|e| format!("failed to lock joiner_ceremony: {e}"))?
-        .replace(ceremony);
 
     let result = sas_display_json(&sas);
     Ok(result.to_string())
@@ -5913,30 +5947,33 @@ fn reconcile_pairing_epoch(
     Ok(())
 }
 
-/// Poll a pairing relay slot with exponential backoff (~60s budget).
+/// Poll a pairing relay slot with backoff, for as long as core waits for a slot.
+///
+/// The other person may still have to type 12 words and a PIN, so an empty slot
+/// is normal for minutes. The relay ends the wait sooner if the session expires.
 ///
 /// Transient relay errors (timeout/network/5xx) are re-polled rather than
 /// aborting — pairing is human-paced and must survive a blip. Bails on a fatal
 /// error or too many consecutive transient failures. Mirrors
 /// `PairingService::wait_for_pairing_slot_bytes` (covered by its tests).
 async fn poll_pairing_slot(
-    relay: &ServerPairingRelay,
+    relay: &dyn prism_sync_core::relay::pairing_relay::PairingRelay,
     rendezvous_id: &str,
     slot: prism_sync_core::relay::PairingSlot,
 ) -> Result<Vec<u8>, String> {
-    use prism_sync_core::relay::pairing_relay::PairingRelay;
+    use prism_sync_core::pairing::lease::LEGACY_SLOT_WAIT_DEADLINE;
     use std::time::Duration;
 
-    let delays = [1, 1, 2, 2, 3, 3, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]; // ~60s total
+    const FIRST_DELAYS: [u64; 6] = [1, 1, 2, 2, 3, 3];
+    const STEADY_DELAY: u64 = 5;
     const MAX_CONSECUTIVE_TRANSIENT: u32 = 5;
+    let started = tokio::time::Instant::now();
+    let mut delays = FIRST_DELAYS.into_iter();
     let mut consecutive_transient = 0u32;
-    for delay in &delays {
+    while started.elapsed() < LEGACY_SLOT_WAIT_DEADLINE {
         match relay.get_slot(rendezvous_id, slot).await {
             Ok(Some(data)) => return Ok(data),
-            Ok(None) => {
-                consecutive_transient = 0;
-                tokio::time::sleep(Duration::from_secs(*delay)).await;
-            }
+            Ok(None) => consecutive_transient = 0,
             Err(e) if e.is_retryable() => {
                 consecutive_transient += 1;
                 if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT {
@@ -5944,10 +5981,10 @@ async fn poll_pairing_slot(
                         "relay error polling {slot:?} after {consecutive_transient} consecutive retries: {e}"
                     ));
                 }
-                tokio::time::sleep(Duration::from_secs(*delay)).await;
             }
             Err(e) => return Err(format!("relay error polling {slot:?}: {e}")),
         }
+        tokio::time::sleep(Duration::from_secs(delays.next().unwrap_or(STEADY_DELAY))).await;
     }
     Err(format!("timeout waiting for pairing slot {slot:?}"))
 }
@@ -9181,6 +9218,77 @@ mod tests {
             json.get("sas_decimal").is_none(),
             "production FFI SAS JSON must not expose a decimal fallback"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joiner_waits_minutes_for_its_code_to_be_used() {
+        use prism_sync_core::relay::pairing_relay::PairingRelay;
+        use prism_sync_core::relay::{MockPairingRelay, PairingSlot};
+        use std::time::Duration;
+
+        let relay = MockPairingRelay::new();
+        let id = hex::encode(relay.create_session(b"bootstrap").await.unwrap());
+        let (polled, ()) = tokio::join!(poll_pairing_slot(&relay, &id, PairingSlot::Init), async {
+            tokio::time::sleep(Duration::from_secs(280)).await;
+            relay.put_slot(&id, PairingSlot::Init, b"init").await.unwrap();
+        });
+        assert_eq!(polled.unwrap(), b"init");
+
+        let id = hex::encode(relay.create_session(b"bootstrap").await.unwrap());
+        let started = tokio::time::Instant::now();
+        let error = poll_pairing_slot(&relay, &id, PairingSlot::Init).await.unwrap_err();
+        assert!(error.contains("timeout waiting"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(310), "the wait must stay bounded");
+    }
+
+    /// The wait holds the ceremony outside its slot, so cancelling must stop the
+    /// wait itself, delete its relay session, and leave a newer code alone.
+    #[tokio::test]
+    async fn cancelling_stops_a_waiting_joiner_and_deletes_its_session() {
+        use axum::http::{Method, StatusCode, Uri};
+        use std::time::Duration;
+
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let polled = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().fallback({
+            let (deleted, polled) = (Arc::clone(&deleted), Arc::clone(&polled));
+            move |method: Method, uri: Uri| async move {
+                if method == Method::DELETE {
+                    lock_or_recover(&deleted).push(uri.path().to_string());
+                } else {
+                    polled.notify_one();
+                }
+                StatusCode::NO_CONTENT
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let handle = create_prism_sync(url, ":memory:".into(), true, String::new(), None).unwrap();
+        let (ceremony, _token, _relay) = make_real_joiner_ceremony().await;
+        let id = ceremony.rendezvous_id_hex();
+        lock_or_recover(&handle.joiner_ceremony).replace(ceremony);
+        let (retry, _token, _relay) = make_real_joiner_ceremony().await;
+        let retry_id = retry.rendezvous_id_hex();
+
+        let (waited, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(get_joiner_sas(&handle), async {
+                polled.notified().await;
+                cancel_pairing_ceremony(&handle).await.unwrap();
+                lock_or_recover(&handle.joiner_ceremony).replace(retry);
+            })
+        })
+        .await
+        .expect("cancelling must end the wait");
+
+        assert!(waited.unwrap_err().contains("cancelled"));
+        assert_eq!(*lock_or_recover(&deleted), vec![format!("/v1/pairing/{id}")]);
+        assert_eq!(
+            lock_or_recover(&handle.joiner_ceremony).as_ref().unwrap().rendezvous_id_hex(),
+            retry_id
+        );
+        server.abort();
     }
 
     #[tokio::test]
