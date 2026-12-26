@@ -9,9 +9,11 @@
 //! mismatch (TOFU model).
 
 use crate::error::{CoreError, Result};
+use crate::pairing::models::MAX_ROTATION_LINKS;
 use crate::pairing::{SignedRegistrySnapshot, SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING};
 use crate::storage::{DeviceRecord, StorageError, SyncStorage};
 use prism_sync_crypto::pq::continuity_proof::MlDsaContinuityProof;
+use sha2::{Digest, Sha256};
 
 const SUPPORTED_REGISTRY_ARTIFACT_VERSION: u8 = 0x03;
 
@@ -241,6 +243,19 @@ impl DeviceRegistryManager {
         sync_id: &str,
         keyring: &[DeviceRecord],
     ) -> Result<()> {
+        Self::check_keyring(storage, sync_id, keyring)?;
+        for device in keyring {
+            Self::pin_device(storage, sync_id, device)?;
+        }
+        Ok(())
+    }
+
+    /// Whether [`Self::import_keyring`] would accept `keyring`.
+    fn check_keyring(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        keyring: &[DeviceRecord],
+    ) -> Result<()> {
         // Preflight every entry before any write: `pin_device` commits per
         // record, so a reject on a later entry would otherwise leave earlier
         // ones partially applied. A duplicate device id is checked here too —
@@ -264,9 +279,6 @@ impl DeviceRegistryManager {
             {
                 return Err(CoreError::DeviceKeyChanged { device_id: device.device_id.clone() });
             }
-        }
-        for device in keyring {
-            Self::pin_device(storage, sync_id, device)?;
         }
         Ok(())
     }
@@ -469,7 +481,7 @@ impl DeviceRegistryManager {
         artifact_blob: &[u8],
         last_imported_version: Option<i64>,
     ) -> Result<i64> {
-        let snapshot = Self::verify_signed_registry_snapshot(storage, sync_id, artifact_blob)?;
+        let (snapshot, signer) = Self::verify_and_identify_signer(storage, sync_id, artifact_blob)?;
 
         let signed_version = snapshot.registry_version;
         let entries = snapshot.entries;
@@ -512,6 +524,11 @@ impl DeviceRegistryManager {
             return Ok(signed_version);
         }
 
+        // Once we know it will be imported, but before the import, which may retire
+        // the key that signed this: a crash in between must not leave a registry we
+        // can no longer verify.
+        Self::check_keyring(storage, sync_id, &device_records)?;
+        Self::remember_accepted_registry(storage, sync_id, &signer, artifact_blob, signed_version)?;
         Self::import_keyring(storage, sync_id, &device_records)?;
 
         Ok(signed_version)
@@ -519,15 +536,19 @@ impl DeviceRegistryManager {
 
     /// Version of the served registry, for a publisher about to replace it.
     ///
-    /// Normally the artifact must verify against a trusted pin. The exception is
-    /// a registry signed by a device that has since been revoked: removing the
-    /// device that approved this one leaves exactly that behind, and if it could
-    /// not be superseded this device could never publish or pair again.
+    /// Normally the artifact must verify against a trusted pin. Two kinds of
+    /// artifact are recognized besides, because if they could not be superseded
+    /// this device could never publish or pair again:
     ///
-    /// The exception is limited to artifacts at or below our own
-    /// `last_imported_registry_version`, so a revoked device cannot introduce
-    /// anything new. Only the version is returned: the replacement's contents
-    /// must come from local pins, never from this artifact.
+    /// - signed by a device that has since been revoked, which is what removing the
+    ///   device that approved the current registry leaves behind;
+    /// - signed with a key its device has since retired, which is what a rotation
+    ///   left behind before devices remembered the registry they accepted.
+    ///
+    /// Both are limited to artifacts at or below our own
+    /// `last_imported_registry_version`, so neither can introduce anything new.
+    /// Only the version is returned: the replacement's contents must come from
+    /// local pins, never from this artifact.
     pub fn served_registry_version(
         storage: &dyn SyncStorage,
         sync_id: &str,
@@ -546,20 +567,115 @@ impl DeviceRegistryManager {
             let Ok(ed_pk) = <[u8; 32]>::try_from(device.ed25519_public_key.as_slice()) else {
                 continue;
             };
-            if device.status != "revoked" || device.ml_dsa_65_public_key.is_empty() {
-                continue;
-            }
-            if let Ok(snapshot) = SignedRegistrySnapshot::verify_and_decode_hybrid(
-                artifact_blob,
-                &ed_pk,
-                &device.ml_dsa_65_public_key,
-            ) {
-                if snapshot.registry_version <= accepted_version {
-                    return Ok(accepted_version);
+            let current = device.ml_dsa_key_generation;
+            let mut signed = (device.status == "revoked")
+                .then(|| {
+                    Self::decode_if_signed_by(storage, sync_id, &device, &ed_pk, artifact_blob)
+                })
+                .and_then(|decoded| decoded.ok());
+            for generation in (current.saturating_sub(MAX_ROTATION_LINKS)..current).rev() {
+                if signed.is_some() {
+                    break;
                 }
+                signed = storage
+                    .get_archived_device_key(sync_id, &device.device_id, generation)?
+                    .and_then(|retired| {
+                        SignedRegistrySnapshot::verify_and_decode_hybrid(
+                            artifact_blob,
+                            &ed_pk,
+                            &retired,
+                        )
+                        .ok()
+                    });
+            }
+            if signed.is_some_and(|snapshot| snapshot.registry_version <= accepted_version) {
+                return Ok(accepted_version);
             }
         }
         Err(error)
+    }
+
+    /// Decode `artifact_blob` if `device` signed it, coping with ML-DSA rotations:
+    ///
+    /// - We know about the rotation: the registry announcing it was signed with the
+    ///   outgoing key, which importing it retired. A retired key is never trusted
+    ///   again; the registry is recognized by being the exact bytes we verified.
+    /// - We missed the rotation: the registry is signed with a key we have never
+    ///   seen, but the key we have pinned authorized that one.
+    fn decode_if_signed_by(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        device: &DeviceRecord,
+        ed_pk: &[u8; 32],
+        artifact_blob: &[u8],
+    ) -> std::result::Result<SignedRegistrySnapshot, String> {
+        let decode = |ml_dsa_pk: &[u8]| {
+            SignedRegistrySnapshot::verify_and_decode_hybrid(artifact_blob, ed_pk, ml_dsa_pk)
+        };
+        let error = match decode(&device.ml_dsa_65_public_key) {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => error,
+        };
+
+        let accepted = storage.get_accepted_registry(sync_id).map_err(|e| e.to_string())?;
+        if accepted.is_some_and(|(signer, digest)| {
+            signer == device.device_id && digest == Sha256::digest(artifact_blob).as_slice()
+        }) {
+            let snapshot = SignedRegistrySnapshot::decode_already_verified(artifact_blob)?;
+            // Something newer may have been accepted since, by publishing it.
+            let baseline = storage
+                .get_sync_metadata(sync_id)
+                .map_err(|e| e.to_string())?
+                .and_then(|m| m.last_imported_registry_version);
+            if baseline.is_some_and(|baseline| snapshot.registry_version < baseline) {
+                return Err("registry is older than one already accepted".into());
+            }
+            return Ok(snapshot);
+        }
+
+        for link in SignedRegistrySnapshot::unverified_rotation_links(artifact_blob) {
+            if link.device_id != device.device_id
+                || link.old_generation != device.ml_dsa_key_generation
+            {
+                continue;
+            }
+            let Some(new_pk) = link.authorized_key(ed_pk, &device.ml_dsa_65_public_key) else {
+                continue;
+            };
+            let Ok(snapshot) = decode(&new_pk) else { continue };
+            // The signer must list the key it signed with, or a later one if this
+            // registry announces a further rotation.
+            let consistent = snapshot.entries.iter().any(|e| {
+                e.device_id == device.device_id
+                    && (e.ml_dsa_key_generation > link.new_generation
+                        || (e.ml_dsa_key_generation == link.new_generation
+                            && e.ml_dsa_65_public_key == new_pk))
+            });
+            if consistent {
+                return Ok(snapshot);
+            }
+        }
+        Err(error)
+    }
+
+    /// Remember `artifact_blob` as accepted, so it stays recognizable after the
+    /// key that signed it is retired. Only call this for an artifact this device
+    /// verified or signed itself.
+    pub fn remember_accepted_registry(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        signer_device_id: &str,
+        artifact_blob: &[u8],
+        registry_version: i64,
+    ) -> Result<()> {
+        let mut tx = storage.begin_tx()?;
+        tx.set_accepted_registry(
+            sync_id,
+            signer_device_id,
+            Sha256::digest(artifact_blob).as_slice(),
+            registry_version,
+        )?;
+        tx.commit()
     }
 
     /// Verify a signed registry artifact against any locally known active
@@ -569,6 +685,16 @@ impl DeviceRegistryManager {
         sync_id: &str,
         artifact_blob: &[u8],
     ) -> Result<SignedRegistrySnapshot> {
+        Self::verify_and_identify_signer(storage, sync_id, artifact_blob)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// [`Self::verify_signed_registry_snapshot`], also naming the signing device.
+    fn verify_and_identify_signer(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        artifact_blob: &[u8],
+    ) -> Result<(SignedRegistrySnapshot, String)> {
         match artifact_blob.first().copied() {
             Some(SUPPORTED_REGISTRY_ARTIFACT_VERSION) => {}
             Some(version) => {
@@ -604,11 +730,7 @@ impl DeviceRegistryManager {
                     continue;
                 }
             };
-            match SignedRegistrySnapshot::verify_and_decode_hybrid(
-                artifact_blob,
-                &ed_pk,
-                &device.ml_dsa_65_public_key,
-            ) {
+            match Self::decode_if_signed_by(storage, sync_id, device, &ed_pk, artifact_blob) {
                 Ok(snapshot) => {
                     match snapshot.entries.iter().find(|e| e.device_id == device.device_id) {
                         None => {
@@ -630,7 +752,7 @@ impl DeviceRegistryManager {
                             SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING
                         );
                     }
-                    return Ok(snapshot);
+                    return Ok((snapshot, device.device_id.clone()));
                 }
                 Err(e) => {
                     last_error = Some(e);
@@ -679,6 +801,250 @@ mod tests {
     fn with_x_wing_public_key(mut device: DeviceRecord, value: u8) -> DeviceRecord {
         device.x_wing_public_key = vec![value; X_WING_PUBLIC_KEY_LEN];
         device
+    }
+
+    // ── registries around an ML-DSA rotation ──
+
+    use crate::pairing::{compute_epoch_key_hash, RegistrySnapshotEntry};
+    use prism_sync_crypto::DeviceSecret;
+
+    const ROTATOR: &str = "a1b2c3d4e5f6";
+
+    fn entry(secret: &DeviceSecret, id: &str, generation: u32) -> RegistrySnapshotEntry {
+        RegistrySnapshotEntry {
+            sync_id: "sync-1".into(),
+            device_id: id.into(),
+            ed25519_public_key: secret.ed25519_keypair(id).unwrap().public_key_bytes().to_vec(),
+            x25519_public_key: secret.x25519_keypair(id).unwrap().public_key_bytes().to_vec(),
+            ml_dsa_65_public_key: secret
+                .ml_dsa_65_keypair_v(id, generation)
+                .unwrap()
+                .public_key_bytes(),
+            ml_kem_768_public_key: secret.ml_kem_768_keypair(id).unwrap().public_key_bytes(),
+            x_wing_public_key: secret.xwing_keypair(id).unwrap().encapsulation_key_bytes(),
+            status: "active".into(),
+            ml_dsa_key_generation: generation,
+            remote_wipe: false,
+        }
+    }
+
+    fn registry(entries: Vec<RegistrySnapshotEntry>, version: i64) -> SignedRegistrySnapshot {
+        let hashes = std::collections::BTreeMap::from([(0, compute_epoch_key_hash(&[1; 32]))]);
+        SignedRegistrySnapshot::new_with_epoch_binding(entries, version, 0, hashes)
+    }
+
+    /// Storage of a peer that has the rotator pinned at `generation`.
+    fn peer_of(secret: &DeviceSecret, generation: u32) -> RusqliteSyncStorage {
+        let storage = make_storage();
+        let mut tx = storage.begin_tx().unwrap();
+        tx.update_current_epoch("sync-1", 0).unwrap();
+        tx.commit().unwrap();
+        let pins = registry(vec![entry(secret, ROTATOR, generation)], 1).to_device_records();
+        DeviceRegistryManager::import_keyring(&storage, "sync-1", &pins).unwrap();
+        storage
+    }
+
+    fn import(storage: &RusqliteSyncStorage, blob: &[u8]) -> Result<i64> {
+        let baseline =
+            storage.get_sync_metadata("sync-1")?.and_then(|m| m.last_imported_registry_version);
+        let version = DeviceRegistryManager::verify_and_import_signed_registry(
+            storage, "sync-1", blob, baseline,
+        )?;
+        crate::registry_publish::ratchet_last_imported_registry_version(
+            storage, "sync-1", version,
+        )?;
+        Ok(version)
+    }
+
+    fn verifies(storage: &RusqliteSyncStorage, blob: &[u8]) -> bool {
+        DeviceRegistryManager::verify_signed_registry_snapshot(storage, "sync-1", blob).is_ok()
+    }
+
+    #[test]
+    fn a_rotation_registry_still_verifies_once_it_retired_its_own_key() {
+        let secret = DeviceSecret::generate();
+        // Second case: the peer also missed the rotation before this one.
+        for pinned in [1, 0] {
+            let blob = registry(vec![entry(&secret, ROTATOR, 2)], 5)
+                .sign_as_device(&secret, ROTATOR, 1)
+                .unwrap();
+            let peer = peer_of(&secret, pinned);
+            assert_eq!(import(&peer, &blob).unwrap(), 5);
+            assert_eq!(
+                peer.get_device_record("sync-1", ROTATOR).unwrap().unwrap().ml_dsa_key_generation,
+                2
+            );
+            assert!(verifies(&peer, &blob), "pinned={pinned}");
+            assert_eq!(import(&peer, &blob).unwrap(), 5, "re-import is a no-op");
+
+            DeviceRegistryManager::revoke_device(&peer, "sync-1", ROTATOR).unwrap();
+            assert!(!verifies(&peer, &blob), "a removed signer vouches for nothing");
+        }
+    }
+
+    /// Whoever holds a retired key, even with the device's Ed25519 key and a
+    /// cooperating relay, gets nothing out of it once the rotation is known.
+    #[test]
+    fn a_retired_key_cannot_sign_anything() {
+        let secret = DeviceSecret::generate();
+        let intruder = entry(&DeviceSecret::generate(), "d9e0f1a2b3c4", 0);
+        let peer = peer_of(&secret, 0);
+        let rotation = registry(vec![entry(&secret, ROTATOR, 1)], 5)
+            .sign_as_device(&secret, ROTATOR, 0)
+            .unwrap();
+        import(&peer, &rotation).unwrap();
+
+        for version in [4, 5, 6] {
+            for (generation, extra) in [(1, true), (1, false), (0, false), (7, false)] {
+                let mut entries = vec![entry(&secret, ROTATOR, generation)];
+                if extra {
+                    entries.push(intruder.clone());
+                }
+                let forged =
+                    registry(entries, version).sign_as_device(&secret, ROTATOR, 0).unwrap();
+                if forged == rotation {
+                    continue;
+                }
+                assert!(!verifies(&peer, &forged), "v{version} generation {generation}");
+                assert!(import(&peer, &forged).is_err());
+            }
+        }
+
+        // Nor can it authorize a different successor: these links start at the
+        // retired generation, or at the current one but signed by the wrong key.
+        let mut skip_ahead = registry(vec![entry(&secret, ROTATOR, 3)], 9);
+        skip_ahead.rotation_links = links(&secret, 0, 3);
+        assert!(!verifies(&peer, &sign_raw(&skip_ahead, &secret, 3)));
+        skip_ahead.rotation_links[0].old_generation = 1;
+        assert!(!verifies(&peer, &sign_raw(&skip_ahead, &secret, 3)));
+
+        let mut tampered = rotation.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(!verifies(&peer, &tampered), "only the exact bytes are recognized");
+    }
+
+    #[test]
+    fn the_remembered_registry_is_forgotten_only_for_a_newer_accepted_one() {
+        let secret = DeviceSecret::generate();
+        let peer = peer_of(&secret, 0);
+        let rotation = registry(vec![entry(&secret, ROTATOR, 1)], 5)
+            .sign_as_device(&secret, ROTATOR, 0)
+            .unwrap();
+        import(&peer, &rotation).unwrap();
+
+        // Validly signed and newer, but refused: it swaps a permanent key.
+        let mut swapped = entry(&secret, ROTATOR, 1);
+        swapped.x_wing_public_key = vec![9; X_WING_PUBLIC_KEY_LEN];
+        let refused = registry(vec![swapped], 6).sign_as_device(&secret, ROTATOR, 1).unwrap();
+        assert!(import(&peer, &refused).is_err());
+        assert!(verifies(&peer, &rotation));
+
+        // A slower import of something older does not replace it.
+        DeviceRegistryManager::remember_accepted_registry(&peer, "sync-1", ROTATOR, b"old", 4)
+            .unwrap();
+        assert!(verifies(&peer, &rotation));
+
+        // Publishing something newer ends it: replayed, it would undo that.
+        crate::registry_publish::ratchet_last_imported_registry_version(&peer, "sync-1", 6)
+            .unwrap();
+        assert!(!verifies(&peer, &rotation));
+        assert_eq!(
+            DeviceRegistryManager::served_registry_version(&peer, "sync-1", &rotation).unwrap(),
+            6,
+            "but it can still be superseded"
+        );
+    }
+
+    /// Superseding is all a retired key's registry is good for, and only one no
+    /// newer than what was already accepted.
+    #[test]
+    fn a_retired_keys_registry_can_be_superseded_but_not_raise_the_version() {
+        let secret = DeviceSecret::generate();
+        let peer = peer_of(&secret, 0);
+        let rotation = |version| {
+            registry(vec![entry(&secret, ROTATOR, 1)], version)
+                .sign_as_device(&secret, ROTATOR, 0)
+                .unwrap()
+        };
+        import(&peer, &rotation(5)).unwrap();
+        let served =
+            |blob: &[u8]| DeviceRegistryManager::served_registry_version(&peer, "sync-1", blob);
+        assert_eq!(served(&rotation(4)).unwrap(), 5);
+        assert!(served(&rotation(6)).is_err());
+        let stranger = registry(vec![entry(&DeviceSecret::generate(), ROTATOR, 0)], 4)
+            .sign_as_device(&DeviceSecret::generate(), ROTATOR, 0)
+            .unwrap();
+        assert!(served(&stranger).is_err());
+    }
+
+    fn links(secret: &DeviceSecret, old: u32, new: u32) -> Vec<crate::pairing::RotationLink> {
+        let blob = registry(vec![entry(secret, ROTATOR, new)], 1)
+            .sign_as_device(secret, ROTATOR, new)
+            .unwrap();
+        let mut links = SignedRegistrySnapshot::unverified_rotation_links(&blob);
+        links.retain(|l| l.old_generation == old);
+        assert_eq!(links.len(), 1);
+        links
+    }
+
+    fn sign_raw(snapshot: &SignedRegistrySnapshot, secret: &DeviceSecret, gen: u32) -> Vec<u8> {
+        snapshot.sign_hybrid(
+            &secret.ed25519_keypair(ROTATOR).unwrap(),
+            &secret.ml_dsa_65_keypair_v(ROTATOR, gen).unwrap(),
+        )
+    }
+
+    #[test]
+    fn rotation_links_are_only_honoured_from_the_pinned_key_to_the_real_signer() {
+        let secret = DeviceSecret::generate();
+        let attacker = DeviceSecret::generate();
+        let peer = peer_of(&secret, 0);
+        let genuine = links(&secret, 0, 1);
+
+        let mut good = registry(vec![entry(&secret, ROTATOR, 1)], 5);
+        good.rotation_links = genuine.clone();
+        assert!(verifies(&peer, &sign_raw(&good, &secret, 1)), "control");
+
+        // The attacker's own keys, with its own link or a copied genuine one.
+        for copied in [links(&attacker, 0, 1), genuine.clone()] {
+            let mut forged = registry(vec![entry(&attacker, ROTATOR, 1)], 5);
+            forged.rotation_links = copied;
+            assert!(!verifies(&peer, &sign_raw(&forged, &attacker, 1)));
+        }
+        // No link at all: an unknown key stays unknown.
+        assert!(!verifies(&peer, &sign_raw(&registry(good.entries.clone(), 5), &secret, 1)));
+        // The signer listing a key other than the one it signed with.
+        let mut inconsistent = registry(vec![entry(&attacker, ROTATOR, 1)], 5);
+        inconsistent.rotation_links = genuine.clone();
+        assert!(!verifies(&peer, &sign_raw(&inconsistent, &secret, 1)));
+        // A link for one device must not help another.
+        let mut other_device = good.clone();
+        other_device.rotation_links[0].device_id = "b7c8d9e0f1a2".into();
+        assert!(!verifies(&peer, &sign_raw(&other_device, &secret, 1)));
+        // A removed device cannot come back through a rotation.
+        DeviceRegistryManager::revoke_device(&peer, "sync-1", ROTATOR).unwrap();
+        assert!(!verifies(&peer, &sign_raw(&good, &secret, 1)));
+        // And a stale registry stays stale, links or not.
+        let current = peer_of(&secret, 0);
+        crate::registry_publish::ratchet_last_imported_registry_version(&current, "sync-1", 6)
+            .unwrap();
+        assert!(import(&current, &sign_raw(&good, &secret, 1)).is_err());
+    }
+
+    /// Published versions of the app and relay read registries without knowing
+    /// the links field, and registries from unrotated devices do not change.
+    #[test]
+    fn rotation_links_only_appear_after_a_rotation_and_stay_small() {
+        let secret = DeviceSecret::generate();
+        let snapshot = registry(vec![entry(&secret, ROTATOR, 0)], 5);
+        let unrotated = snapshot.sign_as_device(&secret, ROTATOR, 0).unwrap();
+        assert!(!String::from_utf8_lossy(&unrotated).contains("rotation_links"));
+
+        let rotated = registry(vec![entry(&secret, ROTATOR, 50)], 5)
+            .sign_as_device(&secret, ROTATOR, 50)
+            .unwrap();
+        assert_eq!(SignedRegistrySnapshot::unverified_rotation_links(&rotated).len(), 4);
+        assert!(rotated.len() < unrotated.len() + 64 * 1024, "{}", rotated.len());
     }
 
     #[test]

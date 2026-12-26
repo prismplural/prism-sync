@@ -985,26 +985,73 @@ impl PairingService {
             devices.iter().find(|device| device.device_id == device_id).ok_or_else(|| {
                 CoreError::Engine("current device missing from active relay device list".into())
             })?;
-        let current_ml_dsa_generation = current_device.ml_dsa_key_generation;
+        // SECURITY: what the group looks like now must come from a signature-verified
+        // source, never the raw `relay.list_devices()` — a relay that swaps a
+        // device's X-Wing key there would otherwise get the new epoch key wrapped
+        // to an attacker key. Source: the relay's latest signed registry,
+        // hybrid-verified against locally-pinned records (None → no existing
+        // peers, i.e. a first pairing).
+        //
+        // It must also be current. An older one is just as validly signed, and
+        // building on it would bring back devices removed since.
+        let verified_registry = match current_signed_registry.as_ref() {
+            Some(response) => {
+                let verified = crate::device_registry::DeviceRegistryManager::verify_signed_registry_snapshot(
+                    storage,
+                    &sync_id,
+                    &response.artifact_blob,
+                )
+                .map_err(|e| {
+                    CoreError::Engine(format!(
+                        "failed to verify relay signed registry while authoring pairing snapshot: {e}"
+                    ))
+                })?;
+                let baseline = storage
+                    .get_sync_metadata(&sync_id)?
+                    .and_then(|m| m.last_imported_registry_version);
+                if baseline.is_some_and(|baseline| verified.registry_version < baseline) {
+                    return Err(CoreError::Engine(format!(
+                        "relay served signed registry version {}, older than version {} already accepted",
+                        verified.registry_version,
+                        baseline.unwrap_or_default()
+                    )));
+                }
+                Some(verified)
+            }
+            None => None,
+        };
+        let pinned_devices = storage.list_device_records(&sync_id)?;
+
+        // Which of our keys the group knows us by. Not the relay's claim: signing
+        // with a later key would move every peer on without us.
+        let current_ml_dsa_generation = pinned_devices
+            .iter()
+            .find(|pin| pin.device_id == device_id)
+            .map(|pin| pin.ml_dsa_key_generation)
+            .max(verified_registry.as_ref().and_then(|registry| {
+                registry
+                    .entries
+                    .iter()
+                    .find(|entry| entry.device_id == device_id)
+                    // Another member may have written this, but only we can derive
+                    // the key.
+                    .filter(|entry| {
+                        device_secret
+                            .ml_dsa_65_keypair_v(&device_id, entry.ml_dsa_key_generation)
+                            .is_ok_and(|key| key.public_key_bytes() == entry.ml_dsa_65_public_key)
+                    })
+                    .map(|entry| entry.ml_dsa_key_generation)
+            }))
+            .unwrap_or(current_device.ml_dsa_key_generation);
         let relay_epoch = current_device.epoch.max(0) as u32;
         let pq_signing_key = device_secret
             .ml_dsa_65_keypair_v(&device_id, current_ml_dsa_generation)
             .map_err(CoreError::Crypto)?;
 
         if relay_epoch > current_epoch {
-            let registry_response = current_signed_registry.clone().ok_or_else(|| {
+            let snapshot = verified_registry.as_ref().ok_or_else(|| {
                 CoreError::Engine(format!(
                     "relay epoch {relay_epoch} is ahead of local epoch {current_epoch}, but no signed registry is available"
-                ))
-            })?;
-            let snapshot = SignedRegistrySnapshot::verify_and_decode_hybrid(
-                &registry_response.artifact_blob,
-                &signing_key.public_key_bytes(),
-                &pq_signing_key.public_key_bytes(),
-            )
-            .map_err(|e| {
-                CoreError::Engine(format!(
-                    "signed registry verification failed during epoch catch-up: {e}"
                 ))
             })?;
             if snapshot.registry_version < SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING {
@@ -1050,36 +1097,20 @@ impl PairingService {
         }
         let epoch_key = self.load_epoch_key(&key_hierarchy, current_epoch)?;
 
-        // SECURITY (C2): existing-device identity keys must come from a
-        // signature-verified source, never the raw `relay.list_devices()` — a
-        // relay that swaps a device's X-Wing key there would otherwise get the
-        // new epoch key wrapped to an attacker key. Source: the relay's latest
-        // signed registry, hybrid-verified against locally-pinned records (None
-        // → no existing peers, i.e. a first pairing).
-        let mut verified_version = None;
+        // Entries the group vouches for, minus any device we know was removed.
+        let verified_version = verified_registry.as_ref().map(|r| r.registry_version);
         let verified_existing: std::collections::HashMap<String, RegistrySnapshotEntry> =
-            match current_signed_registry.as_ref() {
-                Some(response) => {
-                    let verified = crate::device_registry::DeviceRegistryManager::verify_signed_registry_snapshot(
-                        storage,
-                        &sync_id,
-                        &response.artifact_blob,
-                    )
-                    .map_err(|e| {
-                        CoreError::Engine(format!(
-                            "failed to verify relay signed registry while authoring pairing snapshot: {e}"
-                        ))
-                    })?;
-                    verified_version = Some(verified.registry_version);
-                    verified
-                        .entries
-                        .into_iter()
-                        .filter(|entry| entry.status == "active")
-                        .map(|entry| (entry.device_id.clone(), entry))
-                        .collect()
-                }
-                None => std::collections::HashMap::new(),
-            };
+            verified_registry
+                .into_iter()
+                .flat_map(|registry| registry.entries)
+                .filter(|entry| entry.status == "active")
+                .filter(|entry| {
+                    !pinned_devices
+                        .iter()
+                        .any(|pin| pin.device_id == entry.device_id && pin.status == "revoked")
+                })
+                .map(|entry| (entry.device_id.clone(), entry))
+                .collect();
 
         let next_registry_version =
             crate::registry_publish::next_registry_version(storage, &sync_id, verified_version)?;
@@ -1175,6 +1206,9 @@ impl PairingService {
             current_epoch,
             epoch_key_hashes,
         );
+        // Without rotation links: the joiner takes our key from the bundle, and
+        // links would push the bundle past the relay's size limit. The registry
+        // published after the rekey below carries them for everyone else.
         let signed_keyring = registry_snapshot.sign_hybrid(&signing_key, &pq_signing_key);
 
         // V3 hybrid registry approval signature (labeled WNS)
@@ -1354,8 +1388,9 @@ impl PairingService {
             next_epoch,
             next_epoch_hashes,
         );
-        let signed_post_rekey_registry =
-            post_rekey_registry_snapshot.sign_hybrid(&signing_key, &pq_signing_key);
+        let signed_post_rekey_registry = post_rekey_registry_snapshot
+            .sign_as_device(&device_secret, &device_id, current_ml_dsa_generation)
+            .map_err(CoreError::Crypto)?;
         let epoch_key = EpochManager::post_prepared_rekey(
             sync_relay,
             &mut key_hierarchy,
@@ -5568,6 +5603,93 @@ mod tests {
     /// the state after a successful `revoke_and_rekey`.
     #[tokio::test]
     async fn bootstrap_initiator_includes_post_revoke_epoch_in_snapshot() {
+        pair_from_epoch_one(PairCase::default()).await.unwrap();
+    }
+
+    /// The registry served after a key rotation is signed with the outgoing key.
+    /// Importing it retires that key, which must not stop the device pairing.
+    #[tokio::test]
+    async fn bootstrap_initiator_can_pair_after_rotating_its_key() {
+        pair_from_epoch_one(PairCase { rotated: true, ..Default::default() }).await.unwrap();
+    }
+
+    /// The relay can serve an old, validly signed registry from before a removal.
+    /// Building on it would let the removed device back in and give it the next
+    /// epoch key.
+    #[tokio::test]
+    async fn an_old_registry_cannot_bring_a_removed_device_back_through_pairing() {
+        for rotated in [false, true] {
+            let case = PairCase {
+                rotated,
+                members: 2,
+                removed: true,
+                baseline: Some(5),
+                ..Default::default()
+            };
+            let error = pair_from_epoch_one(case).await.unwrap_err().to_string();
+            assert!(
+                error.contains("older") || (rotated && error.contains("could not be verified")),
+                "rotated={rotated}: {error}"
+            );
+
+            // Even when its age gives nothing away, our own removal stands.
+            let case = PairCase {
+                rotated,
+                members: 2,
+                removed: true,
+                baseline: Some(4),
+                ..Default::default()
+            };
+            let (ids, _) = pair_from_epoch_one(case).await.unwrap();
+            assert_eq!(ids.len(), 3, "rotated={rotated}: inviter, remaining member, joiner");
+        }
+    }
+
+    /// Relays refuse a credential bundle above 256 KiB
+    /// (`PAIRING_SESSION_MAX_PAYLOAD_BYTES`). Rotating keys must not use any of it.
+    #[tokio::test]
+    async fn rotating_keys_does_not_grow_the_credential_bundle() {
+        let case = PairCase { rotated: true, members: 2, ..Default::default() };
+        let (ids, size) = pair_from_epoch_one(case).await.unwrap();
+        assert_eq!(ids.len(), 4);
+        assert!(size < 262_144, "{size}");
+    }
+
+    /// The relay's device list is not proof of which key we are known by.
+    #[tokio::test]
+    async fn the_relay_cannot_advance_the_inviters_key_generation() {
+        let case = PairCase { relay_generation_ahead: 3, ..Default::default() };
+        pair_from_epoch_one(case).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "prints sizes; run by hand"]
+    async fn credential_bundle_size_by_group() {
+        for members in 0..6 {
+            let case = PairCase { members, ..Default::default() };
+            let (_, size) = pair_from_epoch_one(case).await.unwrap();
+            println!("BUNDLE devices after pairing={} bytes={size}", members + 2);
+        }
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct PairCase {
+        /// The served registry is the inviter's own rotation announcement.
+        rotated: bool,
+        /// Members besides the inviter.
+        members: usize,
+        /// The first of those members was removed after the served registry.
+        removed: bool,
+        /// Accepted registry version; the served registry is version 4.
+        baseline: Option<i64>,
+        /// How far the relay's device list overstates the inviter's generation.
+        relay_generation_ahead: u32,
+    }
+
+    /// Pair a device from epoch 1. Returns the ids the joiner was told about and
+    /// the size of the credential bundle, or the inviter's error.
+    async fn pair_from_epoch_one(case: PairCase) -> Result<(Vec<String>, usize)> {
+        let PairCase { rotated, members, removed, baseline, relay_generation_ahead } = case;
         let password = "bootstrap-password";
         let relay_url = "https://relay.example.com";
         let sync_id = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
@@ -5602,7 +5724,9 @@ mod tests {
             ml_dsa_key_generation: current_generation,
             needs_rekey: false,
         };
-        let registry_relay = Arc::new(BootstrapRegistryRelay::new(vec![inviter_info.clone()]));
+        let mut listed = inviter_info.clone();
+        listed.ml_dsa_key_generation += relay_generation_ahead;
+        let registry_relay = Arc::new(BootstrapRegistryRelay::new(vec![listed]));
 
         // Seed initiator store at epoch=1 with persisted epoch_key_1, the
         // shape `revoke_and_rekey` leaves behind.
@@ -5625,6 +5749,35 @@ mod tests {
         initiator_store.set("registration_token", b"relay-registration-token").unwrap();
         let mut current_epoch_hashes = build_epoch_key_hashes(&key_hierarchy).unwrap();
         current_epoch_hashes.insert(1, compute_epoch_key_hash(&epoch_1_key));
+        let member_entries: Vec<RegistrySnapshotEntry> = (0..members)
+            .map(|_| {
+                let secret = DeviceSecret::generate();
+                let id = crate::node_id::generate_node_id();
+                RegistrySnapshotEntry {
+                    sync_id: sync_id.to_string(),
+                    ed25519_public_key: secret
+                        .ed25519_keypair(&id)
+                        .unwrap()
+                        .public_key_bytes()
+                        .to_vec(),
+                    x25519_public_key: secret
+                        .x25519_keypair(&id)
+                        .unwrap()
+                        .public_key_bytes()
+                        .to_vec(),
+                    ml_dsa_65_public_key: secret.ml_dsa_65_keypair(&id).unwrap().public_key_bytes(),
+                    ml_kem_768_public_key: secret
+                        .ml_kem_768_keypair(&id)
+                        .unwrap()
+                        .public_key_bytes(),
+                    x_wing_public_key: secret.xwing_keypair(&id).unwrap().encapsulation_key_bytes(),
+                    status: "active".into(),
+                    ml_dsa_key_generation: 0,
+                    remote_wipe: false,
+                    device_id: id,
+                }
+            })
+            .collect();
         let current_registry = SignedRegistrySnapshot::new_with_epoch_binding(
             vec![RegistrySnapshotEntry {
                 sync_id: sync_id.to_string(),
@@ -5637,15 +5790,22 @@ mod tests {
                 status: inviter_info.status.clone(),
                 ml_dsa_key_generation: inviter_info.ml_dsa_key_generation,
                 remote_wipe: false,
-            }],
+            }]
+            .into_iter()
+            .chain(member_entries.iter().cloned())
+            .collect(),
             4,
             1,
             current_epoch_hashes,
         );
+        let signing_generation = current_generation - u32::from(rotated);
+        let current_artifact = current_registry.sign_hybrid(
+            &inviter_signing_key,
+            &device_secret.ml_dsa_65_keypair_v(&device_id, signing_generation).unwrap(),
+        );
         registry_relay.set_signed_registry(SignedRegistryResponse {
             registry_version: 4,
-            artifact_blob: current_registry
-                .sign_hybrid(&inviter_signing_key, &inviter_pq_signing_key),
+            artifact_blob: current_artifact.clone(),
             artifact_kind: "signed_registry_snapshot".to_string(),
         });
         let initiator_service = PairingService::new(initiator_store.clone());
@@ -5683,8 +5843,51 @@ mod tests {
         });
 
         let initiator_storage =
-            initiator_storage_with_self(sync_id, &device_secret, &device_id, current_generation);
-        initiator_service
+            initiator_storage_with_self(sync_id, &device_secret, &device_id, signing_generation);
+        if rotated {
+            let mut tx = initiator_storage.begin_tx().unwrap();
+            tx.update_current_epoch(sync_id, 1).unwrap();
+            tx.commit().unwrap();
+            let version =
+                crate::device_registry::DeviceRegistryManager::verify_and_import_signed_registry(
+                    initiator_storage.as_ref(),
+                    sync_id,
+                    &current_artifact,
+                    None,
+                )
+                .unwrap();
+            crate::registry_publish::ratchet_last_imported_registry_version(
+                initiator_storage.as_ref(),
+                sync_id,
+                version,
+            )
+            .unwrap();
+        }
+        for (index, entry) in member_entries.iter().enumerate() {
+            let record =
+                SignedRegistrySnapshot::new(vec![entry.clone()], 4).to_device_records().remove(0);
+            crate::device_registry::DeviceRegistryManager::pin_device(
+                initiator_storage.as_ref(),
+                sync_id,
+                &record,
+            )
+            .unwrap();
+            if removed && index == 0 {
+                crate::device_registry::DeviceRegistryManager::revoke_device(
+                    initiator_storage.as_ref(),
+                    sync_id,
+                    &entry.device_id,
+                )
+                .unwrap();
+            }
+        }
+        if let Some(baseline) = baseline {
+            let mut tx = initiator_storage.begin_tx().unwrap();
+            tx.update_current_epoch(sync_id, 1).unwrap();
+            tx.update_last_imported_registry_version(sync_id, baseline).unwrap();
+            tx.commit().unwrap();
+        }
+        let result = initiator_service
             .complete_bootstrap_initiator(
                 &initiator,
                 mailbox.as_ref(),
@@ -5693,8 +5896,14 @@ mod tests {
                 registry_relay.as_ref(),
                 initiator_storage.as_ref(),
             )
-            .await
-            .expect("post-revoke initiator must produce a valid bundle");
+            .await;
+        if let Err(error) = result {
+            let credentials =
+                mailbox.get_slot(&joiner_rendezvous_id, PairingSlot::Credentials).await.unwrap();
+            joiner_handle.abort();
+            assert!(credentials.is_none(), "a refused pairing must not hand out credentials");
+            return Err(error);
+        }
 
         // The joiner accepts the bundle iff the inviter's snapshot
         // includes `epoch_key_hashes[current_epoch]`. Pre-fix, this would
@@ -5702,7 +5911,8 @@ mod tests {
         // current_epoch 1".
         let (_joiner_key_hierarchy, joiner_snapshot) = joiner_handle.await.unwrap();
         assert_eq!(
-            joiner_snapshot.registry_version, 5,
+            joiner_snapshot.registry_version,
+            baseline.unwrap_or(4).max(4) + 1,
             "pairing a new device must advance the signed registry version"
         );
         // Bundle's current_epoch reflects the post-rekey advance (initiator
@@ -5725,6 +5935,13 @@ mod tests {
             Some(&compute_epoch_key_hash(&epoch_1_key)),
             "epoch_key_hash for epoch 1 must hash the persisted post-revoke key"
         );
+        let inviter = joiner_snapshot.entries.iter().find(|e| e.device_id == device_id).unwrap();
+        assert_eq!(inviter.ml_dsa_key_generation, current_generation);
+        assert_eq!(inviter.ml_dsa_65_public_key, inviter_info.ml_dsa_65_public_key);
+        Ok((
+            joiner_snapshot.entries.into_iter().map(|e| e.device_id).collect(),
+            mailbox.largest_payload(),
+        ))
     }
 
     /// Helper coverage: a registry-verified set of history keys is persisted

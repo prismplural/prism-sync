@@ -282,6 +282,18 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (sync_id, sender_device_id, reason)
     );
     ",
+    "-- V12: Remember the last registry artifact this device accepted.
+
+    -- The registry that announces a key rotation is signed with the outgoing key,
+    -- which importing it retires, so its signature cannot be checked again while
+    -- the relay keeps serving it. Remembering the exact bytes recognizes it
+    -- without ever trusting the retired key. Device-local, never replicated.
+    CREATE TABLE IF NOT EXISTS accepted_registry (
+        sync_id TEXT PRIMARY KEY,
+        signer_device_id TEXT NOT NULL,
+        artifact_sha256 BLOB NOT NULL,
+        registry_version INTEGER NOT NULL
+    );",
 ];
 
 pub fn apply(conn: &mut Connection) -> Result<(), String> {
@@ -365,6 +377,8 @@ mod tests {
             "pending_epoch_rotation",
             // V11: the sender-level pull-liveness tracker.
             "pull_sender_health",
+            // V12: the last accepted registry artifact.
+            "accepted_registry",
         ] {
             let count: i64 = conn
                 .query_row(

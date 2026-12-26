@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use prism_sync_crypto::pq::{hybrid_signature_contexts, HybridSignature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -421,6 +422,91 @@ pub struct RegistrySnapshotEntry {
     pub remote_wipe: bool,
 }
 
+/// How many past key generations a registry vouches from. A device that missed
+/// more rotations than this in a row has to pair again.
+///
+/// Kept low because it is also how long a retired key stays dangerous: to a device
+/// that has not seen the rotations yet, any of these keys (together with the
+/// device's Ed25519 key) still speaks for the device.
+pub(crate) const MAX_ROTATION_LINKS: u32 = 4;
+
+/// The signer's statement that one of its past ML-DSA keys authorized the key
+/// this registry is signed with, so a device that was offline for the rotation
+/// can still verify the registry. Readers that predate the field ignore it.
+///
+/// Links do not expire: replay protection comes from the registry's version, and
+/// possession of the new key is shown by its signature on the registry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotationLink {
+    pub device_id: String,
+    pub old_generation: u32,
+    pub new_generation: u32,
+    /// Base64, like `signature`: byte arrays are far larger in JSON.
+    new_ml_dsa_pk: String,
+    /// By the device's Ed25519 key and its old ML-DSA key.
+    signature: String,
+}
+
+impl RotationLink {
+    fn message(device_id: &str, old: u32, new: u32, new_ml_dsa_pk: &[u8]) -> Vec<u8> {
+        let mut message = (device_id.len() as u32).to_be_bytes().to_vec();
+        message.extend_from_slice(device_id.as_bytes());
+        message.extend_from_slice(&old.to_be_bytes());
+        message.extend_from_slice(&new.to_be_bytes());
+        message.extend_from_slice(new_ml_dsa_pk);
+        message
+    }
+
+    fn create(
+        device_secret: &prism_sync_crypto::DeviceSecret,
+        device_id: &str,
+        old_generation: u32,
+        new_generation: u32,
+    ) -> prism_sync_crypto::error::Result<Self> {
+        let new_pk =
+            device_secret.ml_dsa_65_keypair_v(device_id, new_generation)?.public_key_bytes();
+        let representative = prism_sync_crypto::pq::build_hybrid_message_representative(
+            hybrid_signature_contexts::REGISTRY_KEY_LINK,
+            &Self::message(device_id, old_generation, new_generation, &new_pk),
+        )?;
+        let signature = HybridSignature {
+            ed25519_sig: device_secret.ed25519_keypair(device_id)?.sign(&representative),
+            ml_dsa_65_sig: device_secret
+                .ml_dsa_65_keypair_v(device_id, old_generation)?
+                .sign(&representative),
+        };
+        Ok(Self {
+            device_id: device_id.to_string(),
+            old_generation,
+            new_generation,
+            new_ml_dsa_pk: BASE64.encode(new_pk),
+            signature: BASE64.encode(signature.to_bytes()),
+        })
+    }
+
+    /// The new key, if the holder of the given old key authorized it.
+    pub(crate) fn authorized_key(
+        &self,
+        ed25519_pk: &[u8; 32],
+        old_ml_dsa_pk: &[u8],
+    ) -> Option<Vec<u8>> {
+        if self.new_generation <= self.old_generation {
+            return None;
+        }
+        let new_pk = BASE64.decode(&self.new_ml_dsa_pk).ok()?;
+        HybridSignature::from_bytes(&BASE64.decode(&self.signature).ok()?)
+            .ok()?
+            .verify_v3(
+                &Self::message(&self.device_id, self.old_generation, self.new_generation, &new_pk),
+                hybrid_signature_contexts::REGISTRY_KEY_LINK,
+                ed25519_pk,
+                old_ml_dsa_pk,
+            )
+            .ok()?;
+        Some(new_pk)
+    }
+}
+
 /// A signed, typed snapshot of the device registry.
 ///
 /// Produced by the inviting device and included (serialized) in
@@ -456,6 +542,9 @@ pub struct SignedRegistrySnapshot {
     /// Required for `registry_version >= SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING`.
     #[serde(default)]
     pub epoch_key_hashes: BTreeMap<u32, [u8; 32]>,
+    /// See [`RotationLink`]. Filled in by [`Self::sign_as_device`].
+    #[serde(default)]
+    pub rotation_links: Vec<RotationLink>,
 }
 
 impl SignedRegistrySnapshot {
@@ -466,7 +555,13 @@ impl SignedRegistrySnapshot {
     /// producing a snapshot at or above
     /// [`SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING`].
     pub fn new(entries: Vec<RegistrySnapshotEntry>, registry_version: i64) -> Self {
-        Self { entries, registry_version, current_epoch: 0, epoch_key_hashes: BTreeMap::new() }
+        Self {
+            entries,
+            registry_version,
+            current_epoch: 0,
+            epoch_key_hashes: BTreeMap::new(),
+            rotation_links: Vec::new(),
+        }
     }
 
     /// Build a snapshot that cryptographically binds the current epoch and
@@ -481,7 +576,13 @@ impl SignedRegistrySnapshot {
         current_epoch: u32,
         epoch_key_hashes: BTreeMap<u32, [u8; 32]>,
     ) -> Self {
-        Self { entries, registry_version, current_epoch, epoch_key_hashes }
+        Self {
+            entries,
+            registry_version,
+            current_epoch,
+            epoch_key_hashes,
+            rotation_links: Vec::new(),
+        }
     }
 
     /// Canonical JSON encoding used for both signing and wire transport.
@@ -552,12 +653,15 @@ impl SignedRegistrySnapshot {
                 registry_version: i64,
                 current_epoch: u32,
                 epoch_key_hashes: &'a BTreeMap<u32, [u8; 32]>,
+                #[serde(skip_serializing_if = "<[_]>::is_empty")]
+                rotation_links: &'a [RotationLink],
                 entries: &'a [RegistrySnapshotEntry],
             }
             serde_json::to_vec(&Wrapper {
                 registry_version: self.registry_version,
                 current_epoch: self.current_epoch,
                 epoch_key_hashes: &self.epoch_key_hashes,
+                rotation_links: &self.rotation_links,
                 entries: &sorted,
             })
             .unwrap_or_default()
@@ -614,6 +718,43 @@ impl SignedRegistrySnapshot {
         out
     }
 
+    /// Sign as `device_id` with its ML-DSA key for `generation`, vouching for that
+    /// key to devices that still hold one of its recent predecessors.
+    pub fn sign_as_device(
+        &self,
+        device_secret: &prism_sync_crypto::DeviceSecret,
+        device_id: &str,
+        generation: u32,
+    ) -> prism_sync_crypto::error::Result<Vec<u8>> {
+        let mut linked = self.clone();
+        linked.rotation_links = (generation.saturating_sub(MAX_ROTATION_LINKS)..generation)
+            .map(|old| RotationLink::create(device_secret, device_id, old, generation))
+            .collect::<prism_sync_crypto::error::Result<_>>()?;
+        Ok(linked.sign_hybrid(
+            &device_secret.ed25519_keypair(device_id)?,
+            &device_secret.ml_dsa_65_keypair_v(device_id, generation)?,
+        ))
+    }
+
+    /// The rotation links in a registry whose signature has NOT been checked.
+    /// They are only candidates for finding the key to check it with.
+    pub(crate) fn unverified_rotation_links(signed_bytes: &[u8]) -> Vec<RotationLink> {
+        #[derive(serde::Deserialize)]
+        struct Links {
+            #[serde(default)]
+            rotation_links: Vec<RotationLink>,
+        }
+        let Some((_, remaining)) = signed_bytes.split_first() else { return Vec::new() };
+        let mut links = HybridSignature::encoded_len(remaining)
+            .ok()
+            .and_then(|len| remaining.get(len..))
+            .and_then(|json| serde_json::from_slice::<Links>(json).ok())
+            .map(|parsed| parsed.rotation_links)
+            .unwrap_or_default();
+        links.truncate(MAX_ROTATION_LINKS as usize);
+        links
+    }
+
     /// Verify and decode a signed snapshot from its wire format.
     ///
     /// Returns the decoded snapshot if the signature is valid, or an error
@@ -645,6 +786,7 @@ impl SignedRegistrySnapshot {
             registry_version: 0,
             current_epoch: 0,
             epoch_key_hashes: BTreeMap::new(),
+            rotation_links: Vec::new(),
         })
     }
 
@@ -688,7 +830,23 @@ impl SignedRegistrySnapshot {
                 expected_ml_dsa_pk,
             )
             .map_err(|e| format!("registry snapshot signature invalid: {e}"))?;
+        Self::decode_payload(json_bytes)
+    }
 
+    /// Decode a registry WITHOUT checking its signature. Only for bytes known to
+    /// be identical to an artifact that was verified before.
+    pub(crate) fn decode_already_verified(
+        signed_bytes: &[u8],
+    ) -> std::result::Result<Self, String> {
+        let (_, remaining) = signed_bytes.split_first().ok_or("signed snapshot too short")?;
+        let signature_len = HybridSignature::encoded_len(remaining)
+            .map_err(|e| format!("registry snapshot signature invalid: {e}"))?;
+        Self::decode_payload(
+            remaining.get(signature_len..).ok_or("signed snapshot missing JSON payload")?,
+        )
+    }
+
+    fn decode_payload(json_bytes: &[u8]) -> std::result::Result<Self, String> {
         #[derive(serde::Deserialize)]
         struct Wrapper {
             registry_version: i64,
@@ -696,6 +854,8 @@ impl SignedRegistrySnapshot {
             current_epoch: u32,
             #[serde(default)]
             epoch_key_hashes: BTreeMap<u32, [u8; 32]>,
+            #[serde(default)]
+            rotation_links: Vec<RotationLink>,
             entries: Vec<RegistrySnapshotEntry>,
         }
 
@@ -734,6 +894,7 @@ impl SignedRegistrySnapshot {
             registry_version: wrapper.registry_version,
             current_epoch: wrapper.current_epoch,
             epoch_key_hashes: wrapper.epoch_key_hashes,
+            rotation_links: wrapper.rotation_links,
         })
     }
 

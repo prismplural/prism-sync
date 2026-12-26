@@ -193,6 +193,13 @@ pub trait SyncStorage: Send + Sync {
         Ok(None)
     }
 
+    /// Signer device id and SHA-256 of the last registry artifact accepted here.
+    ///
+    /// Default: `None` (no-op for in-memory impls).
+    fn get_accepted_registry(&self, _sync_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        Ok(None)
+    }
+
     // ── Pruning reads (default no-op implementations) ──
 
     /// Count applied_ops below a given server_seq. Default: 0 (no-op).
@@ -619,6 +626,19 @@ pub trait SyncStorageTx {
         _ml_dsa_key_generation: u32,
     ) -> Result<Option<Vec<u8>>> {
         Ok(None)
+    }
+
+    /// Remember the registry artifact just accepted, replacing any that is not newer.
+    ///
+    /// Default: no-op for in-memory impls.
+    fn set_accepted_registry(
+        &mut self,
+        _sync_id: &str,
+        _signer_device_id: &str,
+        _artifact_sha256: &[u8],
+        _registry_version: i64,
+    ) -> Result<()> {
+        Ok(())
     }
 
     // ── Cleanup ──

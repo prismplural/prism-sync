@@ -6763,8 +6763,7 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
     };
     // Only a verified version counts: the relay's own counter is unauthenticated.
     // A failed fetch is retryable, so stop before publishing blind. A registry
-    // that does not verify is not an error: after a rotation it is usually our
-    // own previous one, signed with the key we have since replaced.
+    // that does not verify is not an error: the one published here replaces it.
     let served_registry = relay
         .get_signed_registry()
         .await
@@ -6869,14 +6868,9 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
         );
 
         // Sign with Ed25519 (unchanged) + OLD ML-DSA key (what peers have pinned)
-        let ed25519_key = device_secret
-            .ed25519_keypair(&device_id)
-            .map_err(|e| format!("failed to derive Ed25519 key for snapshot: {e}"))?;
-        let old_ml_dsa_key = device_secret
-            .ml_dsa_65_keypair_v(&device_id, current_gen)
-            .map_err(|e| format!("failed to derive old ML-DSA key for snapshot: {e}"))?;
-
-        snapshot.sign_hybrid(&ed25519_key, &old_ml_dsa_key)
+        snapshot
+            .sign_as_device(&device_secret, &device_id, current_gen)
+            .map_err(|e| format!("failed to sign rotation registry: {e}"))?
     };
 
     // 4. Submit rotation to relay
@@ -6891,6 +6885,15 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
             let proof_clone = proof.clone();
             let new_pk_clone = new_pk.clone();
             tokio::task::spawn_blocking(move || {
+                // First, because accepting the rotation retires the key that
+                // signed this registry.
+                DeviceRegistryManager::remember_accepted_registry(
+                    storage.as_ref(),
+                    &sid,
+                    &did,
+                    &signed_snapshot,
+                    next_registry_version,
+                )?;
                 DeviceRegistryManager::accept_ml_dsa_rotation(
                     storage.as_ref(),
                     &sid,

@@ -1151,6 +1151,16 @@ fn query_archived_device_key(
     .map_err(CoreError::from)
 }
 
+fn query_accepted_registry(conn: &Connection, sync_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+    conn.query_row(
+        "SELECT signer_device_id, artifact_sha256 FROM accepted_registry WHERE sync_id = ?1",
+        params![sync_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(CoreError::from)
+}
+
 fn exec_archive_device_key(
     conn: &Connection,
     sync_id: &str,
@@ -1196,6 +1206,7 @@ fn exec_clear_sync_state(conn: &Connection, sync_id: &str) -> Result<()> {
     // Archived verification keys are scoped to this group's device registry; a
     // reset/re-pair rebuilds the registry, so superseded-key history must go too.
     conn.execute("DELETE FROM device_key_history WHERE sync_id = ?1", params![sync_id])?;
+    conn.execute("DELETE FROM accepted_registry WHERE sync_id = ?1", params![sync_id])?;
     conn.execute("DELETE FROM pending_epoch_rotation WHERE sync_id = ?1", params![sync_id])?;
     conn.execute("DELETE FROM pull_sender_health WHERE sync_id = ?1", params![sync_id])?;
     conn.execute("DELETE FROM sync_metadata WHERE sync_id = ?1", params![sync_id])?;
@@ -2020,6 +2031,11 @@ impl SyncStorage for RusqliteSyncStorage {
         query_archived_device_key(&conn, sync_id, device_id, ml_dsa_key_generation)
     }
 
+    fn get_accepted_registry(&self, sync_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let conn = self.conn.lock().expect("mutex poisoned");
+        query_accepted_registry(&conn, sync_id)
+    }
+
     fn count_prunable_applied_ops(&self, sync_id: &str, below_seq: i64) -> Result<usize> {
         let conn = self.conn.lock().expect("mutex poisoned");
         query_count_prunable_applied_ops(&conn, sync_id, below_seq)
@@ -2396,6 +2412,27 @@ impl SyncStorageTx for RusqliteTx<'_> {
         ml_dsa_key_generation: u32,
     ) -> Result<Option<Vec<u8>>> {
         query_archived_device_key(&self.conn, sync_id, device_id, ml_dsa_key_generation)
+    }
+
+    fn set_accepted_registry(
+        &mut self,
+        sync_id: &str,
+        signer_device_id: &str,
+        artifact_sha256: &[u8],
+        registry_version: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO accepted_registry \
+             (sync_id, signer_device_id, artifact_sha256, registry_version) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(sync_id) DO UPDATE SET \
+             signer_device_id = excluded.signer_device_id, \
+             artifact_sha256 = excluded.artifact_sha256, \
+             registry_version = excluded.registry_version \
+             WHERE excluded.registry_version >= accepted_registry.registry_version",
+            params![sync_id, signer_device_id, artifact_sha256, registry_version],
+        )?;
+        Ok(())
     }
 
     // ── Cleanup ──

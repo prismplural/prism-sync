@@ -445,6 +445,8 @@ pub struct MockPairingRelay {
     lease_supported: std::sync::atomic::AtomicBool,
     /// Number of successful renewals observed, for assertions.
     renew_successes: std::sync::atomic::AtomicU64,
+    /// Largest slot payload posted, for checking against real relays' limit.
+    largest_payload: std::sync::atomic::AtomicUsize,
 }
 
 impl MockPairingRelay {
@@ -454,7 +456,13 @@ impl MockPairingRelay {
             next_id_counter: Mutex::new(0),
             lease_supported: std::sync::atomic::AtomicBool::new(true),
             renew_successes: std::sync::atomic::AtomicU64::new(0),
+            largest_payload: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Size in bytes of the largest slot payload posted so far.
+    pub fn largest_payload(&self) -> usize {
+        self.largest_payload.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Test hook: model an old relay that neither echoes the lease version nor
@@ -567,6 +575,7 @@ impl PairingRelay for MockPairingRelay {
         }
 
         session.slots.insert(slot_name, data.to_vec());
+        self.largest_payload.fetch_max(data.len(), std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 

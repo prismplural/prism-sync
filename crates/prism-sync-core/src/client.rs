@@ -1352,8 +1352,7 @@ impl PrismSync {
         let device_secret = self.device_secret.as_ref().ok_or_else(|| {
             CoreError::Engine("device secret not set — call configure_engine first".into())
         })?;
-        let signing_key = device_secret.ed25519_keypair(device_id).map_err(CoreError::Crypto)?;
-        let pq_signing_key = self.device_ml_dsa_signing_key.as_ref().ok_or_else(|| {
+        let generation = self.ml_dsa_key_generation.ok_or_else(|| {
             CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
         })?;
 
@@ -1390,15 +1389,18 @@ impl PrismSync {
                             "repair_signed_registry_epoch_if_needed: failed to ratchet baseline on verified read"
                         );
                     }
-                    if current_snapshot.current_epoch >= target_epoch {
-                        return Ok(());
-                    }
                     let version = current_snapshot.registry_version;
                     let baseline = self
                         .storage
                         .get_sync_metadata(sync_id)?
                         .and_then(|m| m.last_imported_registry_version);
+                    // One older than we already accepted needs replacing whatever
+                    // its epoch: pairing refuses to build on it. A relay restored
+                    // from a backup serves exactly that.
                     if baseline.is_none_or(|baseline| version >= baseline) {
+                        if current_snapshot.current_epoch >= target_epoch {
+                            return Ok(());
+                        }
                         vouched = Some(current_snapshot);
                     }
                     version
@@ -1451,7 +1453,9 @@ impl PrismSync {
                 &self.key_hierarchy,
                 None,
             )?;
-            let signed = snapshot.sign_hybrid(&signing_key, pq_signing_key);
+            let signed = snapshot
+                .sign_as_device(device_secret, device_id, generation)
+                .map_err(CoreError::Crypto)?;
             relay.put_signed_registry(&signed).await.map_err(CoreError::from_relay)?;
             return registry_publish::ratchet_last_imported_registry_version(
                 self.storage.as_ref(),
@@ -1531,7 +1535,9 @@ impl PrismSync {
             target_epoch,
             epoch_key_hashes,
         );
-        let signed = snapshot.sign_hybrid(&signing_key, pq_signing_key);
+        let signed = snapshot
+            .sign_as_device(device_secret, device_id, generation)
+            .map_err(CoreError::Crypto)?;
         let _ = relay.put_signed_registry(&signed).await.map_err(CoreError::from_relay)?;
 
         // Ratchet our own freshness baseline to the version we just published so
@@ -2976,9 +2982,7 @@ impl PrismSync {
         let device_secret = self.device_secret.as_ref().ok_or_else(|| {
             CoreError::Engine("device secret not set — call configure_engine first".into())
         })?;
-        let signing_key =
-            device_secret.ed25519_keypair(self_device_id).map_err(CoreError::Crypto)?;
-        let pq_signing_key = self.device_ml_dsa_signing_key.as_ref().ok_or_else(|| {
+        let generation = self.ml_dsa_key_generation.ok_or_else(|| {
             CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
         })?;
 
@@ -3003,7 +3007,9 @@ impl PrismSync {
             )));
         }
 
-        Ok(snapshot.sign_hybrid(&signing_key, pq_signing_key))
+        snapshot
+            .sign_as_device(device_secret, self_device_id, generation)
+            .map_err(CoreError::Crypto)
     }
 
     /// Clear the epoch-rotation write-ahead journal after the rotation reached a
@@ -3187,9 +3193,7 @@ impl PrismSync {
         let device_secret = self.device_secret.as_ref().ok_or_else(|| {
             CoreError::Engine("device secret not set — call configure_engine first".into())
         })?;
-        let signing_key =
-            device_secret.ed25519_keypair(self_device_id).map_err(CoreError::Crypto)?;
-        let pq_signing_key = self.device_ml_dsa_signing_key.as_ref().ok_or_else(|| {
+        let generation = self.ml_dsa_key_generation.ok_or_else(|| {
             CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
         })?;
 
@@ -3226,7 +3230,9 @@ impl PrismSync {
             &self.key_hierarchy,
             None,
         )?;
-        let signed = snapshot.sign_hybrid(&signing_key, pq_signing_key);
+        let signed = snapshot
+            .sign_as_device(device_secret, self_device_id, generation)
+            .map_err(CoreError::Crypto)?;
         relay.put_signed_registry(&signed).await.map_err(CoreError::from_relay)?;
 
         registry_publish::ratchet_last_imported_registry_version(
@@ -7171,6 +7177,183 @@ mod tests {
             assert_eq!((snapshot.registry_version, snapshot.current_epoch), (9, 1), "{served}");
             let peer = snapshot.entries.iter().find(|e| e.device_id == peer_id).unwrap();
             assert_eq!(peer.status, "active", "{served}");
+        }
+    }
+
+    /// A device offline during a rotation never saw the registry that announced
+    /// the new key. Once the rotated device publishes again, that later registry
+    /// is all there is, so it must be enough to catch up from.
+    #[tokio::test]
+    async fn a_device_that_missed_a_rotation_can_verify_what_comes_after() {
+        for rotations in [1u32, 3] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, target_id, offline_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2", "c8d9e0f1a2b3");
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let before = vec![
+                make_device_info(self_id, &self_secret, 0, "active"),
+                make_device_info(target_id, &DeviceSecret::generate(), 0, "active"),
+                make_device_info(offline_id, &DeviceSecret::generate(), 0, "active"),
+            ];
+            let mut after = before.clone();
+            after[0].ml_dsa_key_generation = rotations;
+            after[0].ml_dsa_65_public_key =
+                self_secret.ml_dsa_65_keypair_v(self_id, rotations).unwrap().public_key_bytes();
+            let relay = Arc::new(RevokeTestRelay::new(after.clone(), RevokeBehavior::Success));
+            sync.configure_engine(
+                relay.clone(),
+                "sync-1".to_string(),
+                self_id.to_string(),
+                0,
+                rotations,
+            );
+            seed_device_registry(&sync, "sync-1", &after);
+            let offline = make_sync();
+            seed_device_registry(&offline, "sync-1", &before);
+
+            sync.revoke_and_rekey(relay.clone(), target_id, false).await.unwrap();
+
+            let blob = relay.get_signed_registry().await.unwrap().unwrap().artifact_blob;
+            DeviceRegistryManager::verify_and_import_signed_registry(
+                offline.storage().as_ref(),
+                "sync-1",
+                &blob,
+                None,
+            )
+            .unwrap();
+            let pin = offline.storage().get_device_record("sync-1", self_id).unwrap().unwrap();
+            assert_eq!(pin.ml_dsa_key_generation, rotations);
+            assert_eq!(pin.ml_dsa_65_public_key, after[0].ml_dsa_65_public_key);
+        }
+    }
+
+    /// A relay restored from a backup serves a registry older than devices have
+    /// accepted. Pairing refuses to build on it, so a sync has to replace it.
+    #[tokio::test]
+    async fn a_registry_older_than_accepted_is_replaced_by_a_sync() {
+        for (baseline, expected) in [(5, 5), (8, 9)] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, removed_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let devices = vec![
+                make_device_info(self_id, &self_secret, 0, "active"),
+                make_device_info(removed_id, &DeviceSecret::generate(), 0, "active"),
+            ];
+            let relay = Arc::new(RevokeTestRelay::new(devices.clone(), RevokeBehavior::Success));
+            seed_device_registry(&sync, "sync-1", &devices);
+            let hashes =
+                PrismSync::build_epoch_key_hashes_for_registry(sync.key_hierarchy()).unwrap();
+            let entries = devices.iter().map(|d| make_registry_entry("sync-1", d)).collect();
+            let old = SignedRegistrySnapshot::new_with_epoch_binding(entries, 5, 0, hashes)
+                .sign_as_device(&self_secret, self_id, 0)
+                .unwrap();
+            relay.put_signed_registry(&old).await.unwrap();
+            let storage = sync.storage().clone();
+            let mut tx = storage.begin_tx().unwrap();
+            tx.update_current_epoch("sync-1", 0).unwrap();
+            tx.update_last_imported_registry_version("sync-1", baseline).unwrap();
+            tx.commit().unwrap();
+            if baseline > 5 {
+                DeviceRegistryManager::revoke_device(storage.as_ref(), "sync-1", removed_id)
+                    .unwrap();
+            }
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+            sync.catch_up_epoch_keys().await.unwrap();
+
+            let blob = relay.get_signed_registry().await.unwrap().unwrap().artifact_blob;
+            let served = DeviceRegistryManager::verify_signed_registry_snapshot(
+                storage.as_ref(),
+                "sync-1",
+                &blob,
+            )
+            .unwrap();
+            assert_eq!(served.registry_version, expected);
+            let removed = served.entries.iter().find(|e| e.device_id == removed_id).unwrap();
+            assert_eq!(removed.status == "revoked", baseline > 5, "removals survive");
+        }
+    }
+
+    /// Groups that rotated a key before devices remembered the registry they
+    /// accepted are stuck on one nobody can verify. An ordinary sync repairs it.
+    #[tokio::test]
+    async fn a_group_stuck_since_an_earlier_rotation_repairs_itself() {
+        for rotated_here in [true, false] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, peer_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let peer_secret = DeviceSecret::generate();
+            let before = vec![
+                make_device_info(self_id, &self_secret, 0, "active"),
+                make_device_info(peer_id, &peer_secret, 0, "active"),
+            ];
+            let (rotator, secret, index) =
+                if rotated_here { (self_id, &self_secret, 0) } else { (peer_id, &peer_secret, 1) };
+            let mut after = before.clone();
+            after[index].ml_dsa_key_generation = 1;
+            after[index].ml_dsa_65_public_key =
+                secret.ml_dsa_65_keypair_v(rotator, 1).unwrap().public_key_bytes();
+
+            let relay = Arc::new(RevokeTestRelay::new(after.clone(), RevokeBehavior::Success));
+            seed_device_registry(&sync, "sync-1", &before);
+            let hashes =
+                PrismSync::build_epoch_key_hashes_for_registry(sync.key_hierarchy()).unwrap();
+            let entries = after.iter().map(|d| make_registry_entry("sync-1", d)).collect();
+            let rotation = SignedRegistrySnapshot::new_with_epoch_binding(entries, 5, 0, hashes)
+                .sign_hybrid(
+                    &secret.ed25519_keypair(rotator).unwrap(),
+                    &secret.ml_dsa_65_keypair_v(rotator, 0).unwrap(),
+                );
+            relay.put_signed_registry(&rotation).await.unwrap();
+            let storage = sync.storage().clone();
+            {
+                let mut tx = storage.begin_tx().unwrap();
+                tx.update_current_epoch("sync-1", 0).unwrap();
+                tx.commit().unwrap();
+            }
+            DeviceRegistryManager::verify_and_import_signed_registry(
+                storage.as_ref(),
+                "sync-1",
+                &rotation,
+                None,
+            )
+            .unwrap();
+            {
+                // As left by a version that did not remember what it accepted.
+                let mut tx = storage.begin_tx().unwrap();
+                tx.update_last_imported_registry_version("sync-1", 5).unwrap();
+                tx.set_accepted_registry("sync-1", rotator, b"nothing", 5).unwrap();
+                tx.commit().unwrap();
+            }
+            let verify = |blob: &[u8]| {
+                DeviceRegistryManager::verify_signed_registry_snapshot(
+                    storage.as_ref(),
+                    "sync-1",
+                    blob,
+                )
+            };
+            assert!(verify(&rotation).is_err(), "stuck");
+
+            sync.configure_engine(
+                relay.clone(),
+                "sync-1".to_string(),
+                self_id.to_string(),
+                0,
+                u32::from(rotated_here),
+            );
+            sync.catch_up_epoch_keys().await.unwrap();
+
+            let blob = relay.get_signed_registry().await.unwrap().unwrap().artifact_blob;
+            let repaired = verify(&blob).unwrap();
+            assert_eq!(repaired.registry_version, 6);
+            assert_eq!(repaired.entries.len(), 2);
         }
     }
 

@@ -45,6 +45,10 @@ pub mod hybrid_signature_contexts {
     pub const DEVICE_CHALLENGE: &[u8] = b"device_challenge";
     /// ML-DSA key rotation continuity proofs.
     pub const ML_DSA_ROTATION: &[u8] = b"ml_dsa_rotation";
+    /// Statements, carried by signed registries, that a past ML-DSA key authorized
+    /// the current one. Separate from `ML_DSA_ROTATION` so that one can never be
+    /// turned into a continuity proof.
+    pub const REGISTRY_KEY_LINK: &[u8] = b"registry_key_link";
 
     /// Legacy signed-prekey context used by `pq::models::SignedPrekey`.
     ///
@@ -66,6 +70,7 @@ pub mod hybrid_signature_contexts {
         ("registry_approval", REGISTRY_APPROVAL),
         ("device_challenge", DEVICE_CHALLENGE),
         ("ml_dsa_rotation", ML_DSA_ROTATION),
+        ("registry_key_link", REGISTRY_KEY_LINK),
     ];
 }
 
@@ -687,5 +692,6 @@ mod tests {
         assert_eq!(hybrid_signature_contexts::REGISTRY_APPROVAL, b"registry_approval");
         assert_eq!(hybrid_signature_contexts::DEVICE_CHALLENGE, b"device_challenge");
         assert_eq!(hybrid_signature_contexts::ML_DSA_ROTATION, b"ml_dsa_rotation");
+        assert_eq!(hybrid_signature_contexts::REGISTRY_KEY_LINK, b"registry_key_link");
     }
 }
