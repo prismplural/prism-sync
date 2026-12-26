@@ -1402,6 +1402,18 @@ impl PairingService {
         )
         .await?;
 
+        // Pin the joiner, whose keys the user just confirmed. Otherwise it stays
+        // unknown here until it first sends something. Only the joiner:
+        // changes to other devices go through `accept_served_registry`. Not fatal,
+        // since the pairing has committed and publishers catch up.
+        let joiner: Vec<_> =
+            pinned.into_iter().filter(|pin| pin.device_id == joiner_device_id).collect();
+        if let Err(error) = crate::device_registry::DeviceRegistryManager::import_keyring(
+            storage, &sync_id, &joiner,
+        ) {
+            tracing::warn!(error = %error, "pairing: failed to pin the joiner");
+        }
+
         self.secure_store.set("epoch", next_epoch.to_string().as_bytes())?;
         use base64::{engine::general_purpose::STANDARD, Engine};
         let encoded = STANDARD.encode(epoch_key.as_slice());

@@ -6687,7 +6687,9 @@ pub async fn snapshot_upload_capability(
 pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, String> {
     // 1. Read credentials and device state from the handle
     let (storage, secure_store, relay_url, allow_insecure) = {
-        let inner = handle.inner.lock().await;
+        let mut inner = handle.inner.lock().await;
+        // The registry published below must cover epochs others have started.
+        inner.catch_up_epoch_keys().await.map_err(|e| e.to_string())?;
         (
             inner.storage().clone(),
             inner.secure_store().clone(),
@@ -6768,19 +6770,55 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
         .get_signed_registry()
         .await
         .map_err(|e| format!("failed to fetch signed registry before rotation: {e}"))?;
+    if let Some(response) = served_registry.as_ref() {
+        if let Err(error) = DeviceRegistryManager::accept_served_registry(
+            storage.clone(),
+            relay.as_ref(),
+            &sync_id,
+            &device_id,
+            &response.artifact_blob,
+        )
+        .await
+        {
+            tracing::warn!(
+                error = %error,
+                "rotate_ml_dsa_key: could not catch up from the served registry"
+            );
+        }
+    }
+    // The relay's epoch decides whether we are behind, not a registry's.
+    let relay_epoch = relay
+        .list_devices()
+        .await
+        .map_err(|e| format!("failed to list devices before rotation: {e}"))?
+        .iter()
+        .find(|d| d.device_id == device_id)
+        .map_or(0, |d| d.epoch.max(0) as u32);
+    if relay_epoch > current_epoch {
+        return Err("this device is missing the newest encryption key; sync and try again".into());
+    }
     let next_registry_version = {
         let sid = sync_id.clone();
+        let did = device_id.clone();
         let storage = storage.clone();
         tokio::task::spawn_blocking(move || {
-            let verified_version = served_registry.and_then(|response| {
+            let own = storage.get_device_record(&sid, &did)?;
+            if !own.is_some_and(|own| {
+                own.status != "revoked" && own.ml_dsa_key_generation <= current_gen
+            }) {
+                return Err(prism_sync_core::CoreError::Engine(
+                    "this device was removed or its key already changed".into(),
+                ));
+            }
+            let served = served_registry.and_then(|response| {
                 DeviceRegistryManager::verify_signed_registry_snapshot(
                     storage.as_ref(),
                     &sid,
                     &response.artifact_blob,
                 )
                 .ok()
-                .map(|snapshot| snapshot.registry_version)
             });
+            let verified_version = served.map(|served| served.registry_version);
             prism_sync_core::registry_publish::next_registry_version(
                 storage.as_ref(),
                 &sid,
@@ -6906,7 +6944,11 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-            response.ml_dsa_key_generation
+            if response.ml_dsa_key_generation != new_gen {
+                tracing::warn!("rotate_ml_dsa_key: relay reported an unexpected generation");
+            }
+            // The generation we published, never one the relay chose.
+            new_gen
         }
         Err(error) => {
             if error.is_retryable()
@@ -6958,6 +7000,17 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
         }
     }
 
+    // The live connection signs every request too. Left on the old key it works
+    // until the relay forgets that key, which a second rotation does at once.
+    let live_relay = lock_or_recover(&handle.relay).clone();
+    if let Some(live_relay) = live_relay.filter(|r| r.is_for_device(&sync_id, &device_id)) {
+        match device_secret.ml_dsa_65_keypair_v(&device_id, final_generation) {
+            Ok(key) => live_relay.set_request_ml_dsa_signing_key(key),
+            // The rotation has committed, so do not report it as failed.
+            Err(error) => tracing::warn!(error = %error, "failed to derive rotated request key"),
+        }
+    }
+
     // After successful rotation, refresh the cached ML-DSA signing key in PrismSync
     // so that subsequent hybrid batch signing uses the new key without requiring
     // a full configure_engine call.
@@ -6978,8 +7031,8 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
 /// (a prior rotation committed remotely but crashed before persisting locally).
 ///
 /// The relay's device list is an unauthenticated hint only — used to decide
-/// whether to bother fetching. The advance is committed solely by importing the
-/// relay's signed registry, which `verify_and_import_signed_registry` checks
+/// whether to bother fetching. The advance is committed solely from the
+/// relay's signed registry, which `advance_own_key` checks
 /// against locally pinned keys and the monotonic registry version. A malicious
 /// relay therefore cannot push the local generation forward without a verifiable
 /// artifact. The returned generation never goes below `current_gen`. The
@@ -7049,22 +7102,32 @@ async fn sync_ml_dsa_generation_forward(
         }
     };
 
-    let self_state_ok =
-        snapshot.entries.iter().find(|e| e.device_id == device_id).is_some_and(|entry| {
-            entry.status == "active"
-                && device_secret
-                    .ml_dsa_65_keypair_v(device_id, entry.ml_dsa_key_generation)
-                    .is_ok_and(|key| key.public_key_bytes() == entry.ml_dsa_65_public_key)
-        });
-    if !self_state_ok {
+    let own_entry = snapshot.entries.iter().find(|entry| {
+        entry.device_id == device_id
+            && entry.status == "active"
+            && device_secret
+                .ml_dsa_65_keypair_v(device_id, entry.ml_dsa_key_generation)
+                .is_ok_and(|key| key.public_key_bytes() == entry.ml_dsa_65_public_key)
+    });
+    let Some(own_entry) = own_entry else {
         tracing::warn!(
             device_id = %redacted_identifier_for_log(device_id),
             "rotate_ml_dsa_key: crash-recovery signed registry has unusable self state; not advancing"
         );
         return current_gen;
-    }
+    };
 
-    if let Err(error) = import_signed_registry(storage.clone(), sync_id, artifact_blob).await {
+    if let Err(error) = accept_own_rotation(
+        storage.clone(),
+        relay,
+        sync_id,
+        device_id,
+        own_entry.ml_dsa_key_generation,
+        &own_entry.ml_dsa_65_public_key,
+        artifact_blob,
+    )
+    .await
+    {
         tracing::warn!(
             device_id = %redacted_identifier_for_log(device_id),
             error = %redact_sensitive_message(&error),
@@ -7081,49 +7144,51 @@ async fn sync_ml_dsa_generation_forward(
     }
 }
 
-async fn import_signed_registry(
+/// Record a rotation of our own that the relay already committed, and take in the
+/// rest of the registry that announces it. The next sync retries the rest, so a
+/// failure there does not undo the rotation.
+async fn accept_own_rotation(
     storage: Arc<dyn SyncStorage>,
+    relay: &dyn SyncRelay,
     sync_id: &str,
+    device_id: &str,
+    generation: u32,
+    ml_dsa_pk: &[u8],
     artifact_blob: Vec<u8>,
-) -> Result<i64, String> {
-    let sid = sync_id.to_string();
-    let last_imported_version = {
+) -> Result<(), String> {
+    {
         let storage = storage.clone();
-        tokio::task::spawn_blocking(move || storage.get_sync_metadata(&sid))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
-            .and_then(|meta| meta.last_imported_registry_version)
-    };
-
-    let sid = sync_id.to_string();
-    let signed_version = {
-        let storage = storage.clone();
+        let (sid, did) = (sync_id.to_string(), device_id.to_string());
+        let (pk, blob) = (ml_dsa_pk.to_vec(), artifact_blob.clone());
         tokio::task::spawn_blocking(move || {
-            DeviceRegistryManager::verify_and_import_signed_registry(
+            DeviceRegistryManager::advance_own_key(
                 storage.as_ref(),
                 &sid,
-                &artifact_blob,
-                last_imported_version,
+                &did,
+                &blob,
+                generation,
+                &pk,
             )
         })
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?
-    };
-
-    let sid = sync_id.to_string();
-    let storage = storage.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut tx = storage.begin_tx()?;
-        tx.update_last_imported_registry_version(&sid, signed_version)?;
-        tx.commit()
-    })
+        .map_err(|e| e.to_string())?;
+    }
+    if let Err(error) = DeviceRegistryManager::accept_served_registry(
+        storage,
+        relay,
+        sync_id,
+        device_id,
+        &artifact_blob,
+    )
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
-    Ok(signed_version)
+    {
+        tracing::warn!(
+            error = %redact_display(&error),
+            "rotate_ml_dsa_key: recorded our rotation but not the rest of its registry"
+        );
+    }
+    Ok(())
 }
 
 async fn reconcile_ml_dsa_rotation_commit(
@@ -7188,8 +7253,16 @@ async fn reconcile_ml_dsa_rotation_commit(
         }
     };
 
-    if let Err(error) =
-        import_signed_registry(storage.clone(), sync_id, signed_registry.artifact_blob).await
+    if let Err(error) = accept_own_rotation(
+        storage.clone(),
+        relay,
+        sync_id,
+        device_id,
+        expected_new_gen,
+        expected_new_pk,
+        signed_registry.artifact_blob,
+    )
+    .await
     {
         tracing::warn!(
             device_id = %redacted_device_id,
@@ -8640,40 +8713,49 @@ mod tests {
 
     #[tokio::test]
     async fn sync_ml_dsa_generation_forward_caps_at_verified_registry() {
-        let sync_id = "sync-1";
-        let device_id = "a1b2c3d4e5f6";
-        let device_secret = DeviceSecret::generate();
-        let record = make_device_record(sync_id, device_id, &device_secret, 0);
-        let storage = Arc::new(RusqliteSyncStorage::in_memory().unwrap());
-        seed_rotation_storage(storage.as_ref(), sync_id, device_id, &record, Some(1));
+        // Also when an ordinary sync has already accepted that registry.
+        for baseline in [1, 2] {
+            let sync_id = "sync-1";
+            let device_id = "a1b2c3d4e5f6";
+            let device_secret = DeviceSecret::generate();
+            let record = make_device_record(sync_id, device_id, &device_secret, 0);
+            let storage = Arc::new(RusqliteSyncStorage::in_memory().unwrap());
+            seed_rotation_storage(storage.as_ref(), sync_id, device_id, &record, Some(baseline));
 
-        // Relay claims gen 99, but the only signed registry it can produce
-        // proves a gen 0 -> 1 rotation. We advance to 1, never to 99.
-        let relay = MockRelay::new();
-        relay.add_device(make_device_info(sync_id, device_id, &device_secret, 99));
-        relay.set_signed_registry(SignedRegistryResponse {
-            registry_version: 2,
-            artifact_blob: make_signed_registry_artifact(sync_id, device_id, &device_secret, 1, 2),
-            artifact_kind: "signed_registry_snapshot".to_string(),
-        });
+            // Relay claims gen 99, but the only signed registry it can produce
+            // proves a gen 0 -> 1 rotation. We advance to 1, never to 99.
+            let relay = MockRelay::new();
+            relay.add_device(make_device_info(sync_id, device_id, &device_secret, 99));
+            relay.set_signed_registry(SignedRegistryResponse {
+                registry_version: 2,
+                artifact_blob: make_signed_registry_artifact(
+                    sync_id,
+                    device_id,
+                    &device_secret,
+                    1,
+                    2,
+                ),
+                artifact_kind: "signed_registry_snapshot".to_string(),
+            });
 
-        let result = sync_ml_dsa_generation_forward(
-            storage.clone(),
-            &relay,
-            &device_secret,
-            sync_id,
-            device_id,
-            0,
-        )
-        .await;
+            let result = sync_ml_dsa_generation_forward(
+                storage.clone(),
+                &relay,
+                &device_secret,
+                sync_id,
+                device_id,
+                0,
+            )
+            .await;
 
-        assert_eq!(result, 1, "must advance only to the cryptographically verified generation");
-        let stored = storage.get_device_record(sync_id, device_id).unwrap().unwrap();
-        assert_eq!(stored.ml_dsa_key_generation, 1);
-        assert_eq!(
-            stored.ml_dsa_65_public_key,
-            device_secret.ml_dsa_65_keypair_v(device_id, 1).unwrap().public_key_bytes()
-        );
+            assert_eq!(result, 1, "must advance only to the cryptographically verified generation");
+            let stored = storage.get_device_record(sync_id, device_id).unwrap().unwrap();
+            assert_eq!(stored.ml_dsa_key_generation, 1);
+            assert_eq!(
+                stored.ml_dsa_65_public_key,
+                device_secret.ml_dsa_65_keypair_v(device_id, 1).unwrap().public_key_bytes()
+            );
+        }
     }
 
     #[tokio::test]

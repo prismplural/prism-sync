@@ -630,7 +630,7 @@ impl PrismSync {
     /// Best-effort: logs and returns `Ok(())` on any relay, registry,
     /// crypto, or storage failure. Sync still proceeds and the normal error
     /// surface reports the underlying problem if recovery didn't fix it.
-    async fn catch_up_epoch_keys(&mut self) -> Result<()> {
+    pub async fn catch_up_epoch_keys(&mut self) -> Result<()> {
         let relay = match self.sync_service.relay() {
             Some(r) => r.clone(),
             None => {
@@ -772,23 +772,24 @@ impl PrismSync {
             }
         };
 
-        // Ratchet-on-verified-read: the registry just verified, so advance
-        // our freshness baseline to its embedded `registry_version` regardless of
-        // whether the epoch catch-up below succeeds. This covers the relay-ahead
-        // path (relay_epoch > local_epoch); the steady-state path ratchets in
-        // repair_signed_registry_epoch_if_needed. Best-effort and non-fatal, and
-        // uses the VERIFIED embedded version, never the relay response's claimed
-        // version. (Sub-floor versions are no-oped by the helper, so this is safe
-        // to call before the floor check below.)
-        if let Err(error) = registry_publish::ratchet_last_imported_registry_version(
-            self.storage.as_ref(),
+        // The registry just verified, so take in what it says and advance our
+        // freshness baseline to it, whether or not the epoch catch-up below
+        // succeeds. This covers the relay-ahead path (relay_epoch > local_epoch);
+        // repair_signed_registry_epoch_if_needed covers the steady state.
+        // Best-effort and non-fatal.
+        if let Err(error) = DeviceRegistryManager::accept_served_registry(
+            self.storage.clone(),
+            relay.as_ref(),
             &sync_id,
-            snapshot.registry_version,
-        ) {
+            &device_id,
+            &registry_response.artifact_blob,
+        )
+        .await
+        {
             tracing::warn!(
                 error = %error,
                 registry_version = snapshot.registry_version,
-                "catch_up_epoch_keys: failed to ratchet baseline on verified read"
+                "catch_up_epoch_keys: failed to import verified registry"
             );
         }
 
@@ -1368,25 +1369,27 @@ impl PrismSync {
                     &response.artifact_blob,
                 );
                 let served_version = if let Ok(current_snapshot) = verified {
-                    // Ratchet-on-verified-read: a signature-verified registry is
-                    // proof of a real published version, so advance our freshness
-                    // baseline to its embedded `registry_version` even when no repair
-                    // is needed. This is the steady-state preflight path (relay_epoch
-                    // == local_epoch), so without this a NULL-baseline device (the
-                    // whole upgrading 0.12.x fleet, plus the creator until its first
-                    // publish) would never populate a baseline and could never confirm
-                    // a genuine revocation. Best-effort and non-fatal — a ratchet
-                    // failure must not block epoch repair — and uses the VERIFIED
-                    // embedded version, never the relay response's claimed version.
-                    if let Err(error) = registry_publish::ratchet_last_imported_registry_version(
-                        self.storage.as_ref(),
+                    // A signature-verified registry is proof of a real published
+                    // version, so take in what it says and advance our freshness
+                    // baseline even when no repair is needed. This is the
+                    // steady-state preflight path (relay_epoch == local_epoch), so
+                    // without this a NULL-baseline device (the whole upgrading
+                    // 0.12.x fleet, plus the creator until its first publish) would
+                    // never populate a baseline and could never confirm a genuine
+                    // revocation. Best-effort: a failure must not block epoch repair.
+                    if let Err(error) = DeviceRegistryManager::accept_served_registry(
+                        self.storage.clone(),
+                        relay,
                         sync_id,
-                        current_snapshot.registry_version,
-                    ) {
+                        device_id,
+                        &response.artifact_blob,
+                    )
+                    .await
+                    {
                         tracing::warn!(
                             error = %error,
                             registry_version = current_snapshot.registry_version,
-                            "repair_signed_registry_epoch_if_needed: failed to ratchet baseline on verified read"
+                            "repair_signed_registry_epoch_if_needed: failed to import verified registry"
                         );
                     }
                     let version = current_snapshot.registry_version;
@@ -2700,6 +2703,34 @@ impl PrismSync {
         }
         let new_epoch = self_device.epoch.max(0) as u32 + 1;
 
+        // The registry published below commits to every epoch key we hold. If a
+        // pairing we have not heard of rotated the epoch, leaving that key out
+        // would keep peers who missed it too from ever recovering it. Best-effort,
+        // so that it cannot block a removal.
+        if self_device.epoch > self.epoch.unwrap_or(0) {
+            let _ = self.catch_up_epoch_keys().await;
+        }
+
+        // Before deciding who survives, learn of devices others have paired, or
+        // they would get no key and vanish from the registry published below.
+        let served_registry = relay.get_signed_registry().await.map_err(CoreError::from_relay)?;
+        if let Some(response) = served_registry.as_ref() {
+            if let Err(error) = DeviceRegistryManager::accept_served_registry(
+                self.storage.clone(),
+                relay.as_ref(),
+                &sync_id,
+                &self_device_id,
+                &response.artifact_blob,
+            )
+            .await
+            {
+                tracing::warn!(
+                    error = %error,
+                    "revoke_and_rekey: could not catch up from the served registry; using local pins"
+                );
+            }
+        }
+
         // 2. Wrap the new epoch key for surviving devices. The locally-pinned
         //    registry — not the relay device list — is the authority for who
         //    may receive a wrapped key, so the relay cannot inject a recipient.
@@ -2718,11 +2749,7 @@ impl PrismSync {
         // artifact no longer verifies; and if the registry cannot be fetched,
         // failing here is retryable, whereas a revoke committed without a
         // publishable registry strands the group.
-        let served_version = match relay
-            .get_signed_registry()
-            .await
-            .map_err(CoreError::from_relay)?
-        {
+        let served_version = match served_registry {
             None => None,
             Some(response) => match DeviceRegistryManager::served_registry_version(
                 self.storage.as_ref(),
@@ -3069,7 +3096,7 @@ impl PrismSync {
         // `validate_wrapped_keys(active_survivor_set)` is the real gate on who
         // receives the new epoch key, so a missing/stale artifact only costs a
         // retry, never correctness.
-        self.import_latest_verified_registry(relay.as_ref(), &sync_id).await;
+        self.import_latest_verified_registry(relay.as_ref(), &sync_id, &self_device_id).await;
 
         // The relay device list is authoritative for the current epoch (local
         // metadata can lag after recovering from a peer's earlier rekey). Only an
@@ -3136,7 +3163,12 @@ impl PrismSync {
     /// Best-effort import of the relay's latest verified signed registry into the
     /// local pinned store. Logs and returns on any failure — callers treat a
     /// missing/stale/unverifiable artifact as "use whatever is pinned locally".
-    async fn import_latest_verified_registry(&self, relay: &dyn SyncRelay, sync_id: &str) {
+    async fn import_latest_verified_registry(
+        &self,
+        relay: &dyn SyncRelay,
+        sync_id: &str,
+        self_device_id: &str,
+    ) {
         let response = match relay.get_signed_registry().await {
             Ok(Some(response)) => response,
             Ok(None) => return,
@@ -3145,37 +3177,16 @@ impl PrismSync {
                 return;
             }
         };
-        // A storage ERROR reading the last imported version must NOT collapse to
-        // `None`: `None` floors the monotonicity gate at -1, which would accept a
-        // rolled-back registry artifact — and this import directly feeds the
-        // wrap-set authority for the rekey reaction. Defer the import on error
-        // (keep whatever is pinned locally) rather than disable the gate. `Ok(None)`
-        // is the legitimate "no prior import" case and keeps `None`.
-        let last_version = match self.storage.get_sync_metadata(sync_id) {
-            Ok(meta) => meta.and_then(|m| m.last_imported_registry_version),
-            Err(error) => {
-                tracing::debug!(
-                    error = %error,
-                    "rekey-needed: registry import deferred (could not read last imported version)"
-                );
-                return;
-            }
-        };
-        match DeviceRegistryManager::verify_and_import_signed_registry(
-            &*self.storage,
+        if let Err(error) = DeviceRegistryManager::accept_served_registry(
+            self.storage.clone(),
+            relay,
             sync_id,
+            self_device_id,
             &response.artifact_blob,
-            last_version,
-        ) {
-            Ok(signed_version) => {
-                if let Ok(mut tx) = self.storage.begin_tx() {
-                    let _ = tx.update_last_imported_registry_version(sync_id, signed_version);
-                    let _ = tx.commit();
-                }
-            }
-            Err(error) => {
-                tracing::debug!(error = %error, "rekey-needed: registry import skipped");
-            }
+        )
+        .await
+        {
+            tracing::debug!(error = %error, "rekey-needed: registry import skipped");
         }
     }
 
@@ -7275,6 +7286,135 @@ mod tests {
             assert_eq!(served.registry_version, expected);
             let removed = served.entries.iter().find(|e| e.device_id == removed_id).unwrap();
             assert_eq!(removed.status == "revoked", baseline > 5, "removals survive");
+        }
+    }
+
+    /// A peer's rotation and a pairing it did, seen first through an ordinary sync
+    /// or not until this device removes someone. Neither may be lost.
+    #[tokio::test]
+    async fn changes_by_a_peer_are_pinned_and_survive_a_removal() {
+        for synced_first in [true, false] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, peer_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+            let (joiner_id, target_id) = ("c1c2c3c4c5c6", "d1d2d3d4d5d6");
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let peer_secret = DeviceSecret::generate();
+            let before = vec![
+                make_device_info(self_id, &self_secret, 0, "active"),
+                make_device_info(peer_id, &peer_secret, 0, "active"),
+                make_device_info(target_id, &DeviceSecret::generate(), 0, "active"),
+            ];
+            let mut after = before.clone();
+            after[1].ml_dsa_key_generation = 1;
+            after[1].ml_dsa_65_public_key =
+                peer_secret.ml_dsa_65_keypair_v(peer_id, 1).unwrap().public_key_bytes();
+            after.push(make_device_info(joiner_id, &DeviceSecret::generate(), 0, "active"));
+
+            let relay = Arc::new(RevokeTestRelay::new(after.clone(), RevokeBehavior::Success));
+            seed_device_registry(&sync, "sync-1", &before);
+            let hashes =
+                PrismSync::build_epoch_key_hashes_for_registry(sync.key_hierarchy()).unwrap();
+            let entries = after.iter().map(|d| make_registry_entry("sync-1", d)).collect();
+            let served = SignedRegistrySnapshot::new_with_epoch_binding(entries, 6, 0, hashes)
+                .sign_as_device(&peer_secret, peer_id, 1)
+                .unwrap();
+            relay.put_signed_registry(&served).await.unwrap();
+            let storage = sync.storage().clone();
+            let mut tx = storage.begin_tx().unwrap();
+            tx.update_current_epoch("sync-1", 0).unwrap();
+            tx.update_last_imported_registry_version("sync-1", 4).unwrap();
+            tx.commit().unwrap();
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+
+            let pin = |id: &str| storage.get_device_record("sync-1", id).unwrap();
+            if synced_first {
+                sync.catch_up_epoch_keys().await.unwrap();
+                assert_eq!(pin(peer_id).unwrap().ml_dsa_key_generation, 1);
+                assert!(pin(joiner_id).is_some());
+            }
+            sync.revoke_and_rekey(relay.clone(), target_id, false).await.unwrap();
+
+            assert_eq!(pin(peer_id).unwrap().ml_dsa_key_generation, 1);
+            let blob = relay.get_signed_registry().await.unwrap().unwrap().artifact_blob;
+            let published = DeviceRegistryManager::verify_signed_registry_snapshot(
+                storage.as_ref(),
+                "sync-1",
+                &blob,
+            )
+            .unwrap();
+            let entry = |id: &str| published.entries.iter().find(|e| e.device_id == id).unwrap();
+            assert_eq!(entry(joiner_id).status, "active");
+            assert_eq!(entry(peer_id).ml_dsa_key_generation, 1);
+            assert_eq!(entry(target_id).status, "revoked");
+        }
+    }
+
+    /// A served registry that differs from the relay's device list changes no pins,
+    /// and a removal still goes through.
+    #[tokio::test]
+    async fn registry_changes_need_the_relay_to_agree() {
+        for synced_first in [true, false] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, peer_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+            let (rekeyed_id, target_id) = ("c1c2c3c4c5c6", "d1d2d3d4d5d6");
+            let (unlisted_id, target) = ("e1e2e3e4e5e6", DeviceSecret::generate());
+            let unknown_status_id = "f1f2f3f4f5f6";
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let devices = vec![
+                make_device_info(self_id, &self_secret, 0, "active"),
+                make_device_info(peer_id, &DeviceSecret::generate(), 0, "active"),
+                make_device_info(rekeyed_id, &DeviceSecret::generate(), 0, "active"),
+                make_device_info(target_id, &target, 0, "active"),
+            ];
+            let mut entries_served = devices.clone();
+            entries_served[0].status = "revoked".into();
+            entries_served[1].status = "revoked".into();
+            entries_served[2].ml_dsa_key_generation = 1;
+            entries_served[2].ml_dsa_65_public_key =
+                target.ml_dsa_65_keypair_v(rekeyed_id, 1).unwrap().public_key_bytes();
+            entries_served.push(make_device_info(unlisted_id, &target, 0, "active"));
+            // Listed by the relay, but with a status we do not know.
+            entries_served.push(make_device_info(unknown_status_id, &target, 0, "other"));
+            let mut listed = devices.clone();
+            listed.push(make_device_info(unknown_status_id, &target, 0, "active"));
+
+            let relay = Arc::new(RevokeTestRelay::new(listed, RevokeBehavior::Success));
+            seed_device_registry(&sync, "sync-1", &devices);
+            let hashes =
+                PrismSync::build_epoch_key_hashes_for_registry(sync.key_hierarchy()).unwrap();
+            let entries = entries_served.iter().map(|d| make_registry_entry("sync-1", d)).collect();
+            let served = SignedRegistrySnapshot::new_with_epoch_binding(entries, 6, 0, hashes)
+                .sign_as_device(&target, target_id, 0)
+                .unwrap();
+            relay.put_signed_registry(&served).await.unwrap();
+            let storage = sync.storage().clone();
+            let mut tx = storage.begin_tx().unwrap();
+            tx.update_current_epoch("sync-1", 0).unwrap();
+            tx.update_last_imported_registry_version("sync-1", 4).unwrap();
+            tx.commit().unwrap();
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+
+            if synced_first {
+                sync.catch_up_epoch_keys().await.unwrap();
+                sync.import_latest_verified_registry(relay.as_ref(), "sync-1", self_id).await;
+            }
+            sync.revoke_and_rekey(relay.clone(), target_id, false).await.unwrap();
+
+            for device in &devices {
+                let pin = storage.get_device_record("sync-1", &device.device_id).unwrap().unwrap();
+                assert_eq!(pin.status == "revoked", device.device_id == target_id);
+                assert_eq!(pin.ml_dsa_key_generation, 0);
+                assert_eq!(pin.ml_dsa_65_public_key, device.ml_dsa_65_public_key);
+            }
+            assert!(storage.get_device_record("sync-1", unlisted_id).unwrap().is_none());
+            let pin = storage.get_device_record("sync-1", unknown_status_id).unwrap().unwrap();
+            assert_eq!(pin.status, "active");
         }
     }
 

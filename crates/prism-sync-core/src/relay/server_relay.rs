@@ -74,7 +74,9 @@ pub struct ServerRelay {
     device_session_token: RwLock<String>,
     refresh_session_lock: tokio::sync::Mutex<()>,
     request_signing_key: SigningKey,
-    request_ml_dsa_signing_key: prism_sync_crypto::DevicePqSigningKey,
+    /// Replaced in place when the device rotates its key, because the engine,
+    /// the recoverer and the WebSocket all share this relay.
+    request_ml_dsa_signing_key: RwLock<prism_sync_crypto::DevicePqSigningKey>,
     registration_token: Option<String>,
     client: Client,
     request_timeout: Duration,
@@ -130,7 +132,7 @@ impl ServerRelay {
             device_session_token: RwLock::new(device_session_token),
             refresh_session_lock: tokio::sync::Mutex::new(()),
             request_signing_key,
-            request_ml_dsa_signing_key,
+            request_ml_dsa_signing_key: RwLock::new(request_ml_dsa_signing_key),
             registration_token,
             client,
             request_timeout: Duration::from_secs(15),
@@ -140,6 +142,17 @@ impl ServerRelay {
             notification_tx,
             ws_client: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// Sign requests with `key` from now on. Call after the relay accepts an
+    /// ML-DSA rotation: it only honours the current key and the one before it.
+    pub fn set_request_ml_dsa_signing_key(&self, key: prism_sync_crypto::DevicePqSigningKey) {
+        *self.request_ml_dsa_signing_key.write().unwrap_or_else(|e| e.into_inner()) = key;
+    }
+
+    /// Whether this relay speaks for `device_id` in `sync_id`.
+    pub fn is_for_device(&self, sync_id: &str, device_id: &str) -> bool {
+        self.sync_id == sync_id && self.device_id == device_id
     }
 
     fn base_path(&self) -> String {
@@ -252,7 +265,11 @@ impl ServerRelay {
         .expect("hardcoded http request context should be <= 255 bytes");
         let hybrid_sig = prism_sync_crypto::pq::HybridSignature {
             ed25519_sig: self.request_signing_key.sign(&m_prime).to_bytes().to_vec(),
-            ml_dsa_65_sig: self.request_ml_dsa_signing_key.sign(&m_prime),
+            ml_dsa_65_sig: self
+                .request_ml_dsa_signing_key
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .sign(&m_prime),
         };
         let mut wire = Vec::with_capacity(1 + hybrid_sig.to_bytes().len());
         wire.push(0x03);
@@ -2069,6 +2086,54 @@ mod tests {
             None,
         )
         .expect("test relay")
+    }
+
+    #[test]
+    fn requests_are_signed_with_the_rotated_key() {
+        let secret = prism_sync_crypto::DeviceSecret::generate();
+        let id = "test-device";
+        let ed = secret.ed25519_keypair(id).unwrap();
+        let ed_pk = ed.public_key_bytes();
+        let relay = ServerRelay::new(
+            "http://localhost".to_string(),
+            "00".repeat(32),
+            id.to_string(),
+            "token".to_string(),
+            ed.into_signing_key(),
+            secret.ml_dsa_65_keypair_v(id, 0).unwrap(),
+            None,
+        )
+        .unwrap();
+        let signed_by = |generation: u32| {
+            let request = relay
+                .apply_signed_auth(relay.client.get("http://localhost/x"), "GET", "/x", b"")
+                .build()
+                .unwrap();
+            let header = |name: &str| request.headers()[name].to_str().unwrap().to_string();
+            let data = relay.build_request_signing_data(
+                "GET",
+                "/x",
+                b"",
+                &header("X-Prism-Timestamp"),
+                &header("X-Prism-Nonce"),
+            );
+            let wire = base64::Engine::decode(&super::BASE64, header("X-Prism-Signature")).unwrap();
+            prism_sync_crypto::pq::HybridSignature::from_bytes(&wire[1..])
+                .unwrap()
+                .verify_v3(
+                    &data,
+                    super::hybrid_signature_contexts::HTTP_REQUEST,
+                    &ed_pk,
+                    &secret.ml_dsa_65_keypair_v(id, generation).unwrap().public_key_bytes(),
+                )
+                .is_ok()
+        };
+        assert!(signed_by(0));
+
+        relay.set_request_ml_dsa_signing_key(secret.ml_dsa_65_keypair_v(id, 1).unwrap());
+
+        assert!(signed_by(1));
+        assert!(!signed_by(0));
     }
 
     #[test]

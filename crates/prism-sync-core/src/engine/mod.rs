@@ -1722,49 +1722,24 @@ impl SyncEngine {
     ) -> Result<SenderKeyInfo> {
         match self.relay.get_signed_registry().await {
             Ok(Some(response)) => {
-                // Read the last imported version for monotonicity check
                 let storage = self.storage.clone();
                 let sid = sync_id.to_string();
-                let last_version =
-                    tokio::task::spawn_blocking(move || storage.get_sync_metadata(&sid))
-                        .await
-                        .map_err(|e| CoreError::Storage(StorageError::Logic(e.to_string())))?
-                        .ok()
-                        .flatten()
-                        .and_then(|m| m.last_imported_registry_version);
-
-                let storage = self.storage.clone();
-                let sid = sync_id.to_string();
-                let blob = response.artifact_blob.clone();
-
-                let import_result = tokio::task::spawn_blocking(move || {
-                    DeviceRegistryManager::verify_and_import_signed_registry(
-                        &*storage,
-                        &sid,
-                        &blob,
-                        last_version,
-                    )
-                })
-                .await
-                .map_err(|e| CoreError::Storage(StorageError::Logic(e.to_string())))?;
+                let own_id = tokio::task::spawn_blocking(move || storage.get_sync_metadata(&sid))
+                    .await
+                    .map_err(|e| CoreError::Storage(StorageError::Logic(e.to_string())))??
+                    .map(|m| m.local_device_id)
+                    .unwrap_or_default();
+                let import_result = DeviceRegistryManager::accept_served_registry(
+                    self.storage.clone(),
+                    self.relay.as_ref(),
+                    sync_id,
+                    &own_id,
+                    &response.artifact_blob,
+                )
+                .await;
 
                 match import_result {
-                    Ok(signed_version) => {
-                        tracing::info!(
-                            "Imported verified registry v{signed_version} for device {}",
-                            device_id
-                        );
-                        // Store the signed (verified) version — not the relay response version
-                        let storage = self.storage.clone();
-                        let sid = sync_id.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let mut tx = storage.begin_tx()?;
-                            tx.update_last_imported_registry_version(&sid, signed_version)?;
-                            tx.commit()
-                        })
-                        .await
-                        .map_err(|e| CoreError::Storage(StorageError::Logic(e.to_string())))?;
-
+                    Ok(()) => {
                         // Retry local lookup after verified import
                         let storage = self.storage.clone();
                         let sid = sync_id.to_string();

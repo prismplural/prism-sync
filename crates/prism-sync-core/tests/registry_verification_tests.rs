@@ -99,6 +99,37 @@ fn make_encrypted_batch_at_generation(
     .unwrap()
 }
 
+/// Serve a registry as a real relay does: having admitted every device and
+/// rotation in it, so that its device list says the same.
+fn serve_registry(relay: &MockRelay, response: SignedRegistryResponse) {
+    #[derive(serde::Deserialize)]
+    struct Artifact {
+        entries: Vec<RegistrySnapshotEntry>,
+    }
+    // [version][len][ed25519 signature][len][ML-DSA signature][JSON]
+    let mut json = &response.artifact_blob[1..];
+    for _ in 0..2 {
+        let len = u32::from_le_bytes(json[..4].try_into().unwrap()) as usize;
+        json = &json[4 + len..];
+    }
+    for e in serde_json::from_slice::<Artifact>(json).unwrap().entries {
+        relay.add_device(DeviceInfo {
+            device_id: e.device_id,
+            epoch: 0,
+            status: e.status,
+            ed25519_public_key: e.ed25519_public_key,
+            x25519_public_key: e.x25519_public_key,
+            ml_dsa_65_public_key: e.ml_dsa_65_public_key,
+            ml_kem_768_public_key: e.ml_kem_768_public_key,
+            x_wing_public_key: e.x_wing_public_key,
+            permission: None,
+            ml_dsa_key_generation: e.ml_dsa_key_generation,
+            needs_rekey: false,
+        });
+    }
+    relay.set_signed_registry(response);
+}
+
 /// Build a signed registry snapshot artifact blob using hybrid signing.
 ///
 /// Returns the signed artifact blob suitable for `set_signed_registry`.
@@ -399,11 +430,14 @@ async fn registry_verification_same_version_artifact_repairs_missing_device_reco
     );
 
     let relay = Arc::new(MockRelay::new());
-    relay.set_signed_registry(SignedRegistryResponse {
-        registry_version,
-        artifact_blob: signed_blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &relay,
+        SignedRegistryResponse {
+            registry_version,
+            artifact_blob: signed_blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
 
     let storage = Arc::new(RusqliteSyncStorage::in_memory().unwrap());
     setup_sync_metadata(&storage, device_a_id);
@@ -1219,11 +1253,14 @@ async fn f13_transient_registry_outage_stalls_then_applies() {
     let mut f = setup_f13_fixture();
 
     // The registry IS resolvable, but the first get_signed_registry call 503s.
-    f.relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: f.signed_blob.clone(),
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &f.relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: f.signed_blob.clone(),
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
     f.relay.fail_next_get_signed_registry(1);
 
     // Cycle 1: the fetch fails -> stall.
@@ -1427,11 +1464,14 @@ async fn f13_budget_exhaustion_quarantines_then_replay_applies() {
 
     // Now make the sender resolvable, then sync: Phase 0b replay applies the
     // quarantined batch and deletes the row.
-    f.relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: f.signed_blob.clone(),
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &f.relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: f.signed_blob.clone(),
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
     let r3 = f
         .engine
         .sync(SYNC_ID, &f.key_hierarchy, &f.signing_key_a, None, f.device_a_id, 0)
@@ -1640,11 +1680,14 @@ async fn generation_mismatch_triggers_registry_fetch() {
     let signed_blob = build_signed_registry_blob(entries, &verifier_secret, verifier_id);
 
     let relay = Arc::new(MockRelay::new());
-    relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: signed_blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: signed_blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
 
     let entity = Arc::new(MockTaskEntity::new());
     let entity_ref: Arc<dyn SyncableEntity> = entity.clone();
@@ -2358,11 +2401,14 @@ async fn hybrid_batch_roundtrip_with_verified_registry() {
     let signed_blob = build_signed_registry_blob(entries, &device_secret_a, device_a_id);
 
     let relay = Arc::new(MockRelay::new());
-    relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: signed_blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: signed_blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
 
     let storage = Arc::new(RusqliteSyncStorage::in_memory().unwrap());
     setup_sync_metadata(&storage, device_a_id);
@@ -2551,11 +2597,14 @@ async fn f16_pre_rotation_batch_verifies_against_archived_key() {
 
     // Resolve with the gen-1 hint via the registry import — this advances the
     // sender's record to gen 1 AND archives the gen-0 key.
-    relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: signed_blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: signed_blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
     engine
         .resolve_sender_keys_with_generation_hint(SYNC_ID, sender_id, Some(1))
         .await
@@ -2893,11 +2942,14 @@ async fn f16_stale_generation_budget_exhaustion_quarantines_then_replay_applies(
         },
     ];
     let signed_blob = build_signed_registry_blob(entries, &verifier_secret, verifier_id);
-    relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: signed_blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: signed_blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
 
     let r3 = engine
         .sync(SYNC_ID, &key_hierarchy, &verifier_signing, None, verifier_id, 0)
@@ -3087,11 +3139,14 @@ async fn sender_health_tracks_quarantine_then_recovery() {
     );
 
     // Make the sender resolvable, then sync: Phase 0b replay applies the batch.
-    f.relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: f.signed_blob.clone(),
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &f.relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: f.signed_blob.clone(),
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
     f.engine
         .sync(SYNC_ID, &f.key_hierarchy, &f.signing_key_a, None, f.device_a_id, 0)
         .await
@@ -3264,11 +3319,14 @@ async fn stale_generation_sender_health_tracks_and_recovers() {
         },
     ];
     let signed_blob = build_signed_registry_blob(entries, &verifier_secret, verifier_id);
-    relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: signed_blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: signed_blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
 
     engine.sync(SYNC_ID, &key_hierarchy, &verifier_signing, None, verifier_id, 0).await.unwrap();
 
@@ -3414,11 +3472,14 @@ async fn sender_recovery_resets_fast_quarantine() {
 
     // Recover: import the registry; Phase 0b replay applies batch-b1 and clears
     // the sender's health (resetting the shortcut).
-    f.relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: f.signed_blob.clone(),
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &f.relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: f.signed_blob.clone(),
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
     f.engine
         .sync(SYNC_ID, &f.key_hierarchy, &f.signing_key_a, None, f.device_a_id, 0)
         .await
@@ -3585,11 +3646,14 @@ async fn refresh_generation_catch_up_resolves_new_generation() {
         &fx.verifier_secret,
         fx.verifier_id,
     );
-    fx.relay.set_signed_registry(SignedRegistryResponse {
-        registry_version: 1,
-        artifact_blob: blob,
-        artifact_kind: "signed_registry_snapshot".to_string(),
-    });
+    serve_registry(
+        &fx.relay,
+        SignedRegistryResponse {
+            registry_version: 1,
+            artifact_blob: blob,
+            artifact_kind: "signed_registry_snapshot".to_string(),
+        },
+    );
     let info = fx
         .engine
         .refresh_sender_registry_for_liveness(SYNC_ID, fx.sender_id, Some(1))

@@ -11,9 +11,11 @@
 use crate::error::{CoreError, Result};
 use crate::pairing::models::MAX_ROTATION_LINKS;
 use crate::pairing::{SignedRegistrySnapshot, SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING};
+use crate::relay::SyncRelay;
 use crate::storage::{DeviceRecord, StorageError, SyncStorage};
 use prism_sync_crypto::pq::continuity_proof::MlDsaContinuityProof;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 const SUPPORTED_REGISTRY_ARTIFACT_VERSION: u8 = 0x03;
 
@@ -93,6 +95,13 @@ pub(crate) fn registry_import_action(
         }
         _ => RegistryImportAction::KeepExisting,
     }
+}
+
+/// See [`DeviceRegistryManager::served_changes`].
+struct ServedChanges {
+    signer: String,
+    version: i64,
+    changes: Vec<DeviceRecord>,
 }
 
 /// Stateless helper for device registry operations.
@@ -534,6 +543,206 @@ impl DeviceRegistryManager {
         Ok(signed_version)
     }
 
+    /// Take in the served registry and advance our baseline to it, in that order.
+    ///
+    /// Advancing the baseline alone would lose a rotation the registry announces,
+    /// and everything the rotated device sends from then on would stall.
+    ///
+    /// Publishers call this before replacing it from local pins, which may be
+    /// behind: a device someone else paired is unknown here until it sends us
+    /// something, and publishing without it would drop it from the group.
+    ///
+    /// A change is taken only if the registry's signature verifies and the relay's
+    /// device list shows the same thing. Both are required; do not relax this. A
+    /// change the relay does not confirm yet is looked at again next time. Our own
+    /// record, `self_device_id`, is never taken from a registry; see
+    /// [`Self::advance_own_key`].
+    pub async fn accept_served_registry(
+        storage: Arc<dyn SyncStorage>,
+        relay: &dyn SyncRelay,
+        sync_id: &str,
+        self_device_id: &str,
+        artifact_blob: &[u8],
+    ) -> Result<()> {
+        let sid = sync_id.to_string();
+        let own_id = self_device_id.to_string();
+        let blob = artifact_blob.to_vec();
+        let store = storage.clone();
+        let needed =
+            Self::blocking(move || Self::served_changes(store.as_ref(), &sid, &own_id, &blob));
+        let Some(served) = needed.await? else { return Ok(()) };
+
+        // Listed after the registry was fetched, so that it is not the older one.
+        let listed = relay.list_devices().await.map_err(CoreError::from_relay)?;
+        let sid = sync_id.to_string();
+        let blob = artifact_blob.to_vec();
+        Self::blocking(move || {
+            let storage = storage.as_ref();
+            let agreed: Vec<DeviceRecord> = served
+                .changes
+                .into_iter()
+                .filter(|change| {
+                    let revoked = change.status == "revoked";
+                    let agrees = match listed.iter().find(|d| d.device_id == change.device_id) {
+                        Some(d) => {
+                            (d.status == "revoked") == revoked
+                                && d.ml_dsa_key_generation == change.ml_dsa_key_generation
+                                && d.ed25519_public_key == change.ed25519_public_key
+                                && d.x25519_public_key == change.x25519_public_key
+                                && d.ml_dsa_65_public_key == change.ml_dsa_65_public_key
+                                && d.ml_kem_768_public_key == change.ml_kem_768_public_key
+                                && d.x_wing_public_key == change.x_wing_public_key
+                        }
+                        // The relay forgets removed devices after a while. One we never
+                        // knew needs no record here.
+                        None => {
+                            revoked
+                                && matches!(
+                                    storage.get_device_record(&sid, &change.device_id),
+                                    Ok(Some(_))
+                                )
+                        }
+                    };
+                    if !agrees {
+                        tracing::debug!(
+                            device_id = %change.device_id,
+                            "ignoring a registry change the relay does not confirm"
+                        );
+                    }
+                    agrees
+                })
+                .collect();
+            Self::check_keyring(storage, &sid, &agreed)?;
+            let is_newer = storage
+                .get_sync_metadata(&sid)?
+                .and_then(|m| m.last_imported_registry_version)
+                .is_none_or(|baseline| served.version > baseline);
+            if is_newer || !agreed.is_empty() {
+                // Before the import, which may retire the key that signed this.
+                Self::remember_accepted_registry(
+                    storage,
+                    &sid,
+                    &served.signer,
+                    &blob,
+                    served.version,
+                )?;
+            }
+            Self::import_keyring(storage, &sid, &agreed)?;
+            crate::registry_publish::ratchet_last_imported_registry_version(
+                storage,
+                &sid,
+                served.version,
+            )
+        })
+        .await
+    }
+
+    async fn blocking<T: Send + 'static>(
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| CoreError::Storage(StorageError::Logic(e.to_string())))?
+    }
+
+    /// What a verified served registry would change here, or None if it is the one
+    /// we already accepted and there is nothing left to take from it.
+    fn served_changes(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        self_device_id: &str,
+        artifact_blob: &[u8],
+    ) -> Result<Option<ServedChanges>> {
+        let (snapshot, signer) = Self::verify_and_identify_signer(storage, sync_id, artifact_blob)?;
+        let version = snapshot.registry_version;
+        let baseline = Self::check_not_stale(storage, sync_id, version)?;
+
+        let mut changes = Vec::new();
+        for mut candidate in snapshot.to_device_records() {
+            if candidate.sync_id != sync_id || candidate.device_id == self_device_id {
+                continue;
+            }
+            // Any other status, once pinned, would make every later removal fail.
+            // The relay has to agree that the device is not revoked.
+            if candidate.status != "revoked" {
+                candidate.status = "active".into();
+            }
+            let existing = storage.get_device_record(sync_id, &candidate.device_id)?;
+            let changed = existing.as_ref().is_none_or(|existing| {
+                (!Self::keys_match(existing, &candidate)
+                    || (existing.status == "revoked") != (candidate.status == "revoked"))
+                    && registry_import_action(
+                        Some(existing),
+                        &candidate,
+                        RegistryImportSource::SignedArtifact,
+                    ) == RegistryImportAction::Write
+            });
+            if changed {
+                changes.push(candidate);
+            }
+        }
+        Ok((baseline != Some(version) || !changes.is_empty()).then_some(ServedChanges {
+            signer,
+            version,
+            changes,
+        }))
+    }
+
+    /// Our baseline, unless `version` is older than it.
+    fn check_not_stale(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        version: i64,
+    ) -> Result<Option<i64>> {
+        let baseline =
+            storage.get_sync_metadata(sync_id)?.and_then(|m| m.last_imported_registry_version);
+        match baseline {
+            Some(accepted) if version < accepted => Err(CoreError::Engine(format!(
+                "stale registry artifact: version {version} < last imported {accepted}"
+            ))),
+            _ => Ok(baseline),
+        }
+    }
+
+    /// Finish a rotation of our own that the relay committed but we did not get to
+    /// record. The served registry must list us as active with exactly this key,
+    /// which the caller must have derived from our own secret.
+    pub fn advance_own_key(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        self_device_id: &str,
+        artifact_blob: &[u8],
+        generation: u32,
+        ml_dsa_pk: &[u8],
+    ) -> Result<()> {
+        let (snapshot, signer) = Self::verify_and_identify_signer(storage, sync_id, artifact_blob)?;
+        Self::check_not_stale(storage, sync_id, snapshot.registry_version)?;
+        let listed = snapshot.entries.iter().any(|e| {
+            e.device_id == self_device_id
+                && e.status == "active"
+                && e.ml_dsa_key_generation == generation
+                && e.ml_dsa_65_public_key == ml_dsa_pk
+        });
+        let own = storage.get_device_record(sync_id, self_device_id)?;
+        let Some(mut own) = own.filter(|own| listed && own.status != "revoked") else {
+            return Err(CoreError::Engine("served registry does not show our rotation".into()));
+        };
+        if generation > own.ml_dsa_key_generation {
+            // First, because this retires the key that signed the registry.
+            Self::remember_accepted_registry(
+                storage,
+                sync_id,
+                &signer,
+                artifact_blob,
+                snapshot.registry_version,
+            )?;
+            own.ml_dsa_key_generation = generation;
+            own.ml_dsa_65_public_key = ml_dsa_pk.to_vec();
+            Self::write_device_record(storage, &own)?;
+        }
+        Ok(())
+    }
+
     /// Version of the served registry, for a publisher about to replace it.
     ///
     /// Normally the artifact must verify against a trusted pin. Two kinds of
@@ -831,6 +1040,62 @@ mod tests {
     fn registry(entries: Vec<RegistrySnapshotEntry>, version: i64) -> SignedRegistrySnapshot {
         let hashes = std::collections::BTreeMap::from([(0, compute_epoch_key_hash(&[1; 32]))]);
         SignedRegistrySnapshot::new_with_epoch_binding(entries, version, 0, hashes)
+    }
+
+    fn listed(entry: &RegistrySnapshotEntry) -> crate::relay::traits::DeviceInfo {
+        crate::relay::traits::DeviceInfo {
+            device_id: entry.device_id.clone(),
+            epoch: 0,
+            status: entry.status.clone(),
+            ed25519_public_key: entry.ed25519_public_key.clone(),
+            x25519_public_key: entry.x25519_public_key.clone(),
+            ml_dsa_65_public_key: entry.ml_dsa_65_public_key.clone(),
+            ml_kem_768_public_key: entry.ml_kem_768_public_key.clone(),
+            x_wing_public_key: entry.x_wing_public_key.clone(),
+            permission: None,
+            ml_dsa_key_generation: entry.ml_dsa_key_generation,
+            needs_rekey: false,
+        }
+    }
+
+    /// A rotation the relay does not confirm at first is taken once it does, though
+    /// the registry announcing it is no longer new. A removal is taken even if the
+    /// relay has forgotten the device.
+    #[tokio::test]
+    async fn an_unconfirmed_change_is_retried_and_an_old_removal_is_taken() {
+        let (secret, removed) = (DeviceSecret::generate(), DeviceSecret::generate());
+        let removed_id = "b7c8d9e0f1a2";
+        let storage = Arc::new(peer_of(&secret, 0));
+        let pins = registry(vec![entry(&removed, removed_id, 0)], 1).to_device_records();
+        DeviceRegistryManager::import_keyring(storage.as_ref(), "sync-1", &pins).unwrap();
+        let mut tombstone = entry(&removed, removed_id, 0);
+        tombstone.status = "revoked".into();
+        let invented_id = "d1d2d3d4d5d6";
+        let mut invented = entry(&DeviceSecret::generate(), invented_id, 0);
+        invented.status = "revoked".into();
+        let blob = registry(vec![entry(&secret, ROTATOR, 1), tombstone, invented], 5)
+            .sign_as_device(&secret, ROTATOR, 0)
+            .unwrap();
+        let pin = |id: &str| storage.get_device_record("sync-1", id).unwrap().unwrap();
+
+        for (relay_generation, expected) in [(0, 0), (1, 1), (1, 1)] {
+            let relay = crate::relay::MockRelay::new();
+            relay.add_device(listed(&entry(&secret, ROTATOR, relay_generation)));
+            DeviceRegistryManager::accept_served_registry(
+                storage.clone(),
+                &relay,
+                "sync-1",
+                "c1c2c3c4c5c6",
+                &blob,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pin(ROTATOR).ml_dsa_key_generation, expected);
+            assert_eq!(pin(removed_id).status, "revoked");
+            assert!(storage.get_device_record("sync-1", invented_id).unwrap().is_none());
+            let metadata = storage.get_sync_metadata("sync-1").unwrap().unwrap();
+            assert_eq!(metadata.last_imported_registry_version, Some(5));
+        }
     }
 
     /// Storage of a peer that has the rotator pinned at `generation`.
