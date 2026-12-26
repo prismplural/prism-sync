@@ -166,6 +166,15 @@ All environment variables with their defaults. Everything is production-ready ou
 | `REVOKE_RATE_LIMIT` | `20` | Max device revocations per group per window |
 | `REVOKE_RATE_WINDOW_SECS` | `3600` | Revocation rate limit window |
 
+### Pairing
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `PAIRING_SESSION_MAX_PAYLOAD_BYTES` | `1048576` | Largest pairing message accepted. Each device already in a group adds about 48 KB, so 1 MiB fits about 20 devices. Relays from before this default used 262144, which stops groups at four devices; set it by hand there. |
+
+If a reverse proxy limits request bodies, it must allow at least this size too.
+nginx allows only 1 MB by default (`client_max_body_size`).
+
 ### Pairing Lease
 
 The opaque pairing lease (v1) keeps a confirmed pairing rendezvous alive while a

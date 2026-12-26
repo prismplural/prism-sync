@@ -672,6 +672,35 @@ async fn test_pairing_payload_too_large_returns_413() {
     assert_eq!(resp.status(), 413);
 }
 
+/// The credential bundle grows by about 48 KB per device already in the group;
+/// one that brings a group to five devices is 268 KB. Sizes are measured by
+/// `credential_bundle_size_by_group` in prism-sync-core.
+#[tokio::test]
+async fn default_limit_accepts_the_bundle_of_a_large_group() {
+    let mut config = test_config();
+    config.pairing_session_max_payload_bytes =
+        prism_sync_relay::config::DEFAULT_PAIRING_SESSION_MAX_PAYLOAD_BYTES;
+    let (url, _server, _db) = start_test_relay_with_config(config).await;
+    let client = Client::new();
+
+    for (size, expected) in [(268_214, 204), (1024 * 1024, 204), (1024 * 1024 + 1, 413)] {
+        let (rid, status) = create_pairing_session(&client, &url, b"small").await;
+        assert_eq!(status, 201);
+        let resp = client
+            .put(format!("{url}/v1/pairing/{rid}/credentials"))
+            .body(vec![7u8; size])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "{size}");
+        if expected == 204 {
+            let resp =
+                client.get(format!("{url}/v1/pairing/{rid}/credentials")).send().await.unwrap();
+            assert_eq!(resp.bytes().await.unwrap().len(), size);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_pairing_put_slot_payload_too_large() {
     let config = Config {

@@ -61,6 +61,12 @@ impl SnapshotStorage {
     }
 }
 
+/// Default `PAIRING_SESSION_MAX_PAYLOAD_BYTES`: 1 MiB, room for a group of about
+/// 20 devices. The credential bundle holds every member's post-quantum keys, about
+/// 48 KB per device. A session can hold several payloads this size until its TTL
+/// runs out, so weigh the disk space before raising it.
+pub const DEFAULT_PAIRING_SESSION_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 // ── Pairing lease protocol constants ─────────────────────────────────────────
 //
 // These mirror `prism_sync_core::pairing::lease` exactly. The relay crate is
@@ -336,6 +342,7 @@ pub struct Config {
     /// Maximum pairing session creation rate per IP per minute.
     pub pairing_session_rate_limit: u32,
     /// Maximum payload size for pairing session slots (bytes).
+    /// Default: [`DEFAULT_PAIRING_SESSION_MAX_PAYLOAD_BYTES`].
     pub pairing_session_max_payload_bytes: usize,
     /// Opaque pairing lease (v1) configuration. Grouped into one value so it
     /// carries a `Default` and so every existing `Config` literal gains exactly
@@ -862,7 +869,7 @@ impl Config {
             pairing_session_max_payload_bytes: parse_env_with(
                 &env,
                 "PAIRING_SESSION_MAX_PAYLOAD_BYTES",
-                262144, // 256 KB — PQ credential bundles with ML-DSA/ML-KEM/X-Wing keys
+                DEFAULT_PAIRING_SESSION_MAX_PAYLOAD_BYTES,
             ),
             // Dark by default: the lease is opt-in per deployment.
             pairing_lease: PairingLeaseConfig {
@@ -1326,10 +1333,9 @@ pub fn localhost_test_config() -> Config {
         registration_enabled: true,
         pairing_session_ttl_secs: 300,
         pairing_session_rate_limit: 100,
-        // 256 KB to match production — real PQ credential bundles (ML-DSA /
-        // ML-KEM / X-Wing keys + signed registry) exceed the relay test
-        // harness's 32 KB, which would 413 the pairing credentials PUT.
-        pairing_session_max_payload_bytes: 262144,
+        // The real default: credential bundles exceed the relay test harness's
+        // 32 KB, which would 413 the pairing credentials PUT.
+        pairing_session_max_payload_bytes: DEFAULT_PAIRING_SESSION_MAX_PAYLOAD_BYTES,
         // Lease defaults for tests: disabled (matching production default), with
         // the v1 caps and limiter sizes available for tests that enable it.
         pairing_lease: PairingLeaseConfig::default(),

@@ -5645,8 +5645,8 @@ mod tests {
         }
     }
 
-    /// Relays refuse a credential bundle above 256 KiB
-    /// (`PAIRING_SESSION_MAX_PAYLOAD_BYTES`). Rotating keys must not use any of it.
+    /// Relays limit the credential bundle (`PAIRING_SESSION_MAX_PAYLOAD_BYTES`), older
+    /// ones to 256 KiB. Rotating keys must not use any of it.
     #[tokio::test]
     async fn rotating_keys_does_not_grow_the_credential_bundle() {
         let case = PairCase { rotated: true, members: 2, ..Default::default() };
