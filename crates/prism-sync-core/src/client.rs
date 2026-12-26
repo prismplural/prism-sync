@@ -1357,53 +1357,108 @@ impl PrismSync {
             CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
         })?;
 
-        let registry_version = match relay.get_signed_registry().await {
+        // The verified, current registry being extended. None when there is none,
+        // it was signed by a device removed since, or it is older than one we
+        // already accepted: the relay can produce any of those at will.
+        let mut vouched: Option<SignedRegistrySnapshot> = None;
+        let served_version = match relay.get_signed_registry().await {
             Ok(Some(response)) => {
-                let current_snapshot = DeviceRegistryManager::verify_signed_registry_snapshot(
+                let verified = DeviceRegistryManager::verify_signed_registry_snapshot(
                     self.storage.as_ref(),
                     sync_id,
                     &response.artifact_blob,
-                )
-                .map_err(|e| {
-                    CoreError::Engine(format!(
-                        "signed registry verification failed before epoch repair: {e}"
-                    ))
-                })?;
-                // Ratchet-on-verified-read: a signature-verified registry is
-                // proof of a real published version, so advance our freshness
-                // baseline to its embedded `registry_version` even when no repair
-                // is needed. This is the steady-state preflight path (relay_epoch
-                // == local_epoch), so without this a NULL-baseline device (the
-                // whole upgrading 0.12.x fleet, plus the creator until its first
-                // publish) would never populate a baseline and could never confirm
-                // a genuine revocation. Best-effort and non-fatal — a ratchet
-                // failure must not block epoch repair — and uses the VERIFIED
-                // embedded version, never the relay response's claimed version.
-                if let Err(error) = registry_publish::ratchet_last_imported_registry_version(
-                    self.storage.as_ref(),
-                    sync_id,
-                    current_snapshot.registry_version,
-                ) {
-                    tracing::warn!(
-                        error = %error,
-                        registry_version = current_snapshot.registry_version,
-                        "repair_signed_registry_epoch_if_needed: failed to ratchet baseline on verified read"
-                    );
-                }
-                if current_snapshot.current_epoch >= target_epoch {
-                    return Ok(());
-                }
-                (current_snapshot.registry_version + 1)
-                    .max(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING)
+                );
+                let served_version = if let Ok(current_snapshot) = verified {
+                    // Ratchet-on-verified-read: a signature-verified registry is
+                    // proof of a real published version, so advance our freshness
+                    // baseline to its embedded `registry_version` even when no repair
+                    // is needed. This is the steady-state preflight path (relay_epoch
+                    // == local_epoch), so without this a NULL-baseline device (the
+                    // whole upgrading 0.12.x fleet, plus the creator until its first
+                    // publish) would never populate a baseline and could never confirm
+                    // a genuine revocation. Best-effort and non-fatal — a ratchet
+                    // failure must not block epoch repair — and uses the VERIFIED
+                    // embedded version, never the relay response's claimed version.
+                    if let Err(error) = registry_publish::ratchet_last_imported_registry_version(
+                        self.storage.as_ref(),
+                        sync_id,
+                        current_snapshot.registry_version,
+                    ) {
+                        tracing::warn!(
+                            error = %error,
+                            registry_version = current_snapshot.registry_version,
+                            "repair_signed_registry_epoch_if_needed: failed to ratchet baseline on verified read"
+                        );
+                    }
+                    if current_snapshot.current_epoch >= target_epoch {
+                        return Ok(());
+                    }
+                    let version = current_snapshot.registry_version;
+                    let baseline = self
+                        .storage
+                        .get_sync_metadata(sync_id)?
+                        .and_then(|m| m.last_imported_registry_version);
+                    if baseline.is_none_or(|baseline| version >= baseline) {
+                        vouched = Some(current_snapshot);
+                    }
+                    version
+                } else {
+                    // Signed by a device removed since: supersede it whatever
+                    // its epoch, since nobody still trusted can verify it.
+                    DeviceRegistryManager::served_registry_version(
+                        self.storage.as_ref(),
+                        sync_id,
+                        &response.artifact_blob,
+                    )
+                    .map_err(|e| {
+                        CoreError::Engine(format!(
+                            "signed registry verification failed before epoch repair: {e}"
+                        ))
+                    })?
+                };
+                Some(served_version)
             }
-            Ok(None) => SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING,
+            Ok(None) => None,
             Err(error) => return Err(CoreError::from_relay(error)),
         };
+        let registry_version = registry_publish::next_registry_version(
+            self.storage.as_ref(),
+            sync_id,
+            served_version,
+        )?;
 
         let epoch_key_hashes = Self::build_epoch_key_hashes_for_registry(&self.key_hierarchy)?;
         if !epoch_key_hashes.contains_key(&target_epoch) {
             return Ok(());
         }
+
+        let Some(vouched) = vouched else {
+            // We are about to publish above every peer's baseline with nothing
+            // current to extend, so the relay's device list gets no say, least of
+            // all in who is revoked: build from local pins alone. If it says we
+            // are gone ourselves, it is not ours to publish.
+            if !devices.iter().any(|d| d.device_id == device_id && d.status == "active") {
+                return Err(CoreError::Engine(
+                    "cannot repair signed registry: current device missing or non-active".into(),
+                ));
+            }
+            let snapshot = registry_publish::build_signed_registry_from_pinned(
+                self.storage.as_ref(),
+                sync_id,
+                device_id,
+                registry_version,
+                target_epoch,
+                &self.key_hierarchy,
+                None,
+            )?;
+            let signed = snapshot.sign_hybrid(&signing_key, pq_signing_key);
+            relay.put_signed_registry(&signed).await.map_err(CoreError::from_relay)?;
+            return registry_publish::ratchet_last_imported_registry_version(
+                self.storage.as_ref(),
+                sync_id,
+                registry_version,
+            );
+        };
 
         // Revoked-absorbing republish: emit EVERY relay-listed device, not
         // just active ones, so a survivor's epoch repair carries forward the
@@ -1411,52 +1466,53 @@ impl PrismSync {
         // record is authoritative for revocation: a device is emitted as
         // "revoked" if EITHER the relay reports it revoked OR our locally-pinned
         // record is revoked — a malicious relay cannot un-revoke a device this
-        // way. We prefer locally-pinned key bytes when a pin exists so the
-        // republished entry matches what peers already verified against.
+        // way. Keys come from the local pin, else from the verified registry
+        // being extended. A device neither vouches for is left out: the relay's
+        // word alone must never put an identity into a registry we sign.
         let pinned = DeviceRegistryManager::list_devices(self.storage.as_ref(), sync_id)?;
         let entries: Vec<RegistrySnapshotEntry> = devices
             .iter()
-            .map(|device| {
+            .filter_map(|device| {
                 let pin = pinned.iter().find(|p| p.device_id == device.device_id);
-                let locally_revoked = pin.is_some_and(|p| p.status == "revoked");
-                let status = if locally_revoked || device.status == "revoked" {
+                let entry = match pin {
+                    Some(p) => RegistrySnapshotEntry {
+                        sync_id: sync_id.to_string(),
+                        device_id: p.device_id.clone(),
+                        ed25519_public_key: p.ed25519_public_key.clone(),
+                        x25519_public_key: p.x25519_public_key.clone(),
+                        ml_dsa_65_public_key: p.ml_dsa_65_public_key.clone(),
+                        ml_kem_768_public_key: p.ml_kem_768_public_key.clone(),
+                        x_wing_public_key: p.x_wing_public_key.clone(),
+                        status: p.status.clone(),
+                        ml_dsa_key_generation: p.ml_dsa_key_generation,
+                        remote_wipe: false,
+                    },
+                    None => {
+                        let Some(entry) =
+                            vouched.entries.iter().find(|e| e.device_id == device.device_id)
+                        else {
+                            tracing::warn!(
+                                device_id = %device.device_id,
+                                "registry repair: leaving out a device only the relay vouches for"
+                            );
+                            return None;
+                        };
+                        entry.clone()
+                    }
+                };
+                let status = if entry.status == "revoked" || device.status == "revoked" {
                     "revoked"
                 } else {
                     "active"
                 };
-                let (ed25519, x25519, ml_dsa, ml_kem, x_wing, generation) = match pin {
-                    Some(p) => (
-                        p.ed25519_public_key.clone(),
-                        p.x25519_public_key.clone(),
-                        p.ml_dsa_65_public_key.clone(),
-                        p.ml_kem_768_public_key.clone(),
-                        p.x_wing_public_key.clone(),
-                        p.ml_dsa_key_generation,
-                    ),
-                    None => (
-                        device.ed25519_public_key.clone(),
-                        device.x25519_public_key.clone(),
-                        device.ml_dsa_65_public_key.clone(),
-                        device.ml_kem_768_public_key.clone(),
-                        device.x_wing_public_key.clone(),
-                        device.ml_dsa_key_generation,
-                    ),
-                };
-                RegistrySnapshotEntry {
-                    sync_id: sync_id.to_string(),
-                    device_id: device.device_id.clone(),
-                    ed25519_public_key: ed25519,
-                    x25519_public_key: x25519,
-                    ml_dsa_65_public_key: ml_dsa,
-                    ml_kem_768_public_key: ml_kem,
-                    x_wing_public_key: x_wing,
+                Some(RegistrySnapshotEntry {
                     status: status.to_string(),
-                    ml_dsa_key_generation: generation,
                     // The repair backstop republishes tombstones but never authors
                     // a wipe intent (wipe intent isn't pinned locally); H3 wipe
                     // durability is a known follow-up.
                     remote_wipe: false,
-                }
+                    ..entry
+                })
             })
             .collect();
 
@@ -2651,6 +2707,48 @@ impl PrismSync {
                 &pinned,
             )?;
 
+        // Choose the replacement registry's version before anything changes. The
+        // target may have signed the served registry, so once it is revoked that
+        // artifact no longer verifies; and if the registry cannot be fetched,
+        // failing here is retryable, whereas a revoke committed without a
+        // publishable registry strands the group.
+        let served_version = match relay
+            .get_signed_registry()
+            .await
+            .map_err(CoreError::from_relay)?
+        {
+            None => None,
+            Some(response) => match DeviceRegistryManager::served_registry_version(
+                self.storage.as_ref(),
+                &sync_id,
+                &response.artifact_blob,
+            ) {
+                Ok(version) => {
+                    // Persisted so an interrupted revoke can still be repaired.
+                    let _ = registry_publish::ratchet_last_imported_registry_version(
+                        self.storage.as_ref(),
+                        &sync_id,
+                        version,
+                    );
+                    Some(version)
+                }
+                // Unverifiable, e.g. the target rotated its key unseen. That must
+                // not block removing it, and leaving it served would strand us.
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "revoke_and_rekey: served registry does not verify; superseding our last accepted version"
+                    );
+                    None
+                }
+            },
+        };
+        let new_registry_version = registry_publish::next_registry_version(
+            self.storage.as_ref(),
+            &sync_id,
+            served_version,
+        )?;
+
         // 3. Pin the local revocation tombstone BEFORE building the registry, so
         //    the pins-only builder emits the target as an explicit
         //    status=="revoked" entry. A pin failure means we cannot prove the
@@ -2708,17 +2806,14 @@ impl PrismSync {
         //    atomic revoke. Only attach it when the tombstone pin succeeded and
         //    the built snapshot actually carries the target as revoked.
         let attached_registry = if tombstone_pinned {
-            match self
-                .build_signed_revocation_registry(
-                    relay.as_ref(),
-                    &sync_id,
-                    &self_device_id,
-                    target_device_id,
-                    new_epoch,
-                    remote_wipe,
-                )
-                .await
-            {
+            match self.build_signed_revocation_registry(
+                &sync_id,
+                &self_device_id,
+                target_device_id,
+                new_registry_version,
+                new_epoch,
+                remote_wipe,
+            ) {
                 Ok(signed) => Some(signed),
                 Err(error) => {
                     tracing::warn!(
@@ -2840,6 +2935,7 @@ impl PrismSync {
                     &sync_id,
                     &self_device_id,
                     target_device_id,
+                    new_registry_version,
                     committed_epoch,
                     remote_wipe,
                 )
@@ -2868,12 +2964,12 @@ impl PrismSync {
     /// When `remote_wipe` is set, the admin's wipe intent is bound into the
     /// target's signed revoked entry (`wipe_target`) so the victim reads it back
     /// from the verified registry rather than trusting a relay-controlled bit.
-    async fn build_signed_revocation_registry(
+    fn build_signed_revocation_registry(
         &self,
-        relay: &dyn SyncRelay,
         sync_id: &str,
         self_device_id: &str,
         target_device_id: &str,
+        new_version: i64,
         epoch: u32,
         remote_wipe: bool,
     ) -> Result<Vec<u8>> {
@@ -2885,24 +2981,6 @@ impl PrismSync {
         let pq_signing_key = self.device_ml_dsa_signing_key.as_ref().ok_or_else(|| {
             CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
         })?;
-
-        let new_version = match relay.get_signed_registry().await {
-            Ok(Some(response)) => {
-                let current = DeviceRegistryManager::verify_signed_registry_snapshot(
-                    self.storage.as_ref(),
-                    sync_id,
-                    &response.artifact_blob,
-                )
-                .map_err(|e| {
-                    CoreError::Engine(format!(
-                        "signed registry verification failed before atomic-attach build: {e}"
-                    ))
-                })?;
-                (current.registry_version + 1).max(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING)
-            }
-            Ok(None) => SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING,
-            Err(error) => return Err(CoreError::from_relay(error)),
-        };
 
         let wipe_target = remote_wipe.then_some(target_device_id);
         let snapshot = registry_publish::build_signed_registry_from_pinned(
@@ -3115,9 +3193,9 @@ impl PrismSync {
             CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
         })?;
 
-        let new_version = match relay.get_signed_registry().await {
+        let served_version = match relay.get_signed_registry().await {
             Ok(Some(response)) => {
-                let current = DeviceRegistryManager::verify_signed_registry_snapshot(
+                let served_version = DeviceRegistryManager::served_registry_version(
                     self.storage.as_ref(),
                     sync_id,
                     &response.artifact_blob,
@@ -3127,11 +3205,16 @@ impl PrismSync {
                         "signed registry verification failed before post-rekey publish: {e}"
                     ))
                 })?;
-                (current.registry_version + 1).max(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING)
+                Some(served_version)
             }
-            Ok(None) => SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING,
+            Ok(None) => None,
             Err(error) => return Err(CoreError::from_relay(error)),
         };
+        let new_version = registry_publish::next_registry_version(
+            self.storage.as_ref(),
+            sync_id,
+            served_version,
+        )?;
 
         // A standalone rekey changes no membership, so no wipe intent is bound.
         let snapshot = registry_publish::build_signed_registry_from_pinned(
@@ -3185,74 +3268,18 @@ impl PrismSync {
         sync_id: &str,
         self_device_id: &str,
         target_device_id: &str,
+        new_version: i64,
         committed_epoch: u32,
         remote_wipe: bool,
     ) -> Result<()> {
-        let device_secret = self.device_secret.as_ref().ok_or_else(|| {
-            CoreError::Engine("device secret not set — call configure_engine first".into())
-        })?;
-        let signing_key =
-            device_secret.ed25519_keypair(self_device_id).map_err(CoreError::Crypto)?;
-        let pq_signing_key = self.device_ml_dsa_signing_key.as_ref().ok_or_else(|| {
-            CoreError::Engine("ML-DSA signing key not set — call configure_engine first".into())
-        })?;
-
-        // Choose a version strictly above the currently-served artifact (same
-        // pattern as the epoch repair publisher), floored at the epoch-binding
-        // minimum. A fetch failure is treated as "no served artifact yet".
-        let new_version = match relay.get_signed_registry().await {
-            Ok(Some(response)) => {
-                let current = DeviceRegistryManager::verify_signed_registry_snapshot(
-                    self.storage.as_ref(),
-                    sync_id,
-                    &response.artifact_blob,
-                )
-                .map_err(|e| {
-                    CoreError::Engine(format!(
-                        "signed registry verification failed before revocation publish: {e}"
-                    ))
-                })?;
-                (current.registry_version + 1).max(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING)
-            }
-            Ok(None) => SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING,
-            Err(error) => return Err(CoreError::from_relay(error)),
-        };
-
-        // H3 composition: when the admin requested a remote wipe, name the target
-        // as the builder's `wipe_target` so its (pinned-revoked) entry binds
-        // `remote_wipe = true` into the registry signature. The repair backstop
-        // republish passes `None`, so only this explicit revocation carries the
-        // bit. The builder draws the target's keys + revoked status from the
-        // local pins (set just above by `DeviceRegistryManager::revoke_device`),
-        // never the raw relay list.
-        let snapshot = registry_publish::build_signed_registry_from_pinned(
-            self.storage.as_ref(),
+        let signed = self.build_signed_revocation_registry(
             sync_id,
             self_device_id,
+            target_device_id,
             new_version,
             committed_epoch,
-            &self.key_hierarchy,
-            if remote_wipe { Some(target_device_id) } else { None },
+            remote_wipe,
         )?;
-
-        // Belt-and-braces: refuse to publish a tombstone-LESS artifact at the
-        // new epoch. The caller only reaches here after a successful local
-        // revoked pin, so the builder should already carry the target as
-        // revoked — but verifying it here closes the gap if the pin were ever
-        // racing/partial, since a tombstone-less publish at the current epoch
-        // would silently disarm the epoch-repair backstop (which only fires
-        // while the served artifact's epoch lags).
-        let target_revoked = snapshot
-            .entries
-            .iter()
-            .any(|entry| entry.device_id == target_device_id && entry.status == "revoked");
-        if !target_revoked {
-            return Err(CoreError::Engine(format!(
-                "refusing to publish revocation registry: built snapshot does not carry target {target_device_id} as revoked"
-            )));
-        }
-
-        let signed = snapshot.sign_hybrid(&signing_key, pq_signing_key);
         relay.put_signed_registry(&signed).await.map_err(CoreError::from_relay)?;
 
         // Ratchet our own baseline forward so we never treat our just-published
@@ -6833,6 +6860,396 @@ mod tests {
         );
     }
 
+    /// The device being removed is often the one that signed the served
+    /// registry (it approved this device's pairing). Its key must still verify
+    /// that artifact, or this device can never publish a replacement and every
+    /// later pairing from it fails.
+    #[tokio::test]
+    async fn revoke_and_rekey_replaces_registry_signed_by_the_removed_device() {
+        let mut sync = make_sync();
+        sync.initialize("test-password", &[1u8; 16]).unwrap();
+
+        let self_device_id = "a1b2c3d4e5f6";
+        let target_device_id = "b7c8d9e0f1a2";
+        let target_secret = DeviceSecret::generate();
+        let self_secret =
+            DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec()).unwrap();
+        let devices = vec![
+            make_device_info(self_device_id, &self_secret, 0, "active"),
+            make_device_info(target_device_id, &target_secret, 0, "active"),
+        ];
+        let relay = Arc::new(RevokeTestRelay::new(devices.clone(), RevokeBehavior::Success));
+        sync.configure_engine(
+            relay.clone(),
+            "sync-1".to_string(),
+            self_device_id.to_string(),
+            0,
+            0,
+        );
+        seed_device_registry(&sync, "sync-1", &relay.devices());
+
+        let epoch_0_key: [u8; 32] = sync.key_hierarchy().epoch_key(0).unwrap().try_into().unwrap();
+        {
+            // A paired device always has a metadata row.
+            let mut tx = sync.storage().begin_tx().unwrap();
+            tx.update_current_epoch("sync-1", 0).unwrap();
+            tx.commit().unwrap();
+        }
+        relay.set_signed_registry(signed_registry_with_entries(
+            "sync-1",
+            &target_secret,
+            target_device_id,
+            &devices,
+            0,
+            &[(0, epoch_0_key)],
+        ));
+
+        sync.revoke_and_rekey(relay.clone(), target_device_id, false).await.unwrap();
+
+        let served = relay.get_signed_registry().await.unwrap().unwrap();
+        let snapshot = DeviceRegistryManager::verify_signed_registry_snapshot(
+            sync.storage().as_ref(),
+            "sync-1",
+            &served.artifact_blob,
+        )
+        .expect("the remaining device must be able to verify the served registry");
+        assert_eq!(snapshot.registry_version, SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING + 1);
+        assert_eq!(snapshot.current_epoch, 1);
+    }
+
+    /// Devices already stuck by an earlier version hold a revoked pin for the
+    /// signer of the served registry. Repair replaces a registry they accepted
+    /// before the removal, but nothing the removed device signed afterwards.
+    #[tokio::test]
+    async fn repair_supersedes_only_an_already_accepted_registry_from_a_removed_device() {
+        for (accepted_version, repaired) in [
+            (Some(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING), true),
+            (Some(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING - 1), false),
+            (None, false),
+        ] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let self_id = "a1b2c3d4e5f6";
+            let removed_id = "b7c8d9e0f1a2";
+            let removed_secret = DeviceSecret::generate();
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let devices = vec![
+                make_device_info(self_id, &self_secret, 0, "active"),
+                make_device_info(removed_id, &removed_secret, 0, "active"),
+            ];
+            let relay = Arc::new(RevokeTestRelay::new(devices.clone(), RevokeBehavior::Success));
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+            seed_device_registry(&sync, "sync-1", &relay.devices());
+            let epoch_0_key: [u8; 32] =
+                sync.key_hierarchy().epoch_key(0).unwrap().try_into().unwrap();
+            relay.set_signed_registry(signed_registry_with_entries(
+                "sync-1",
+                &removed_secret,
+                removed_id,
+                &devices,
+                0,
+                &[(0, epoch_0_key)],
+            ));
+            DeviceRegistryManager::revoke_device(sync.storage().as_ref(), "sync-1", removed_id)
+                .unwrap();
+            if let Some(version) = accepted_version {
+                let mut tx = sync.storage().begin_tx().unwrap();
+                tx.update_current_epoch("sync-1", 0).unwrap();
+                tx.update_last_imported_registry_version("sync-1", version).unwrap();
+                tx.commit().unwrap();
+            }
+
+            // Drive the path a routine sync takes.
+            sync.catch_up_epoch_keys().await.unwrap();
+
+            let served = relay.get_signed_registry().await.unwrap().unwrap();
+            let verified = DeviceRegistryManager::verify_signed_registry_snapshot(
+                sync.storage().as_ref(),
+                "sync-1",
+                &served.artifact_blob,
+            );
+            assert_eq!(verified.is_ok(), repaired, "accepted={accepted_version:?}");
+            if let Ok(snapshot) = verified {
+                let removed = snapshot.entries.iter().find(|e| e.device_id == removed_id).unwrap();
+                assert_eq!(removed.status, "revoked");
+            }
+        }
+    }
+
+    /// The relay's device list is untrusted: repair must never sign an identity
+    /// that neither a local pin nor a verified registry vouches for. Covers both
+    /// the ordinary epoch-lag repair and replacing a removed device's registry,
+    /// which the relay can trigger at will by replaying the old artifact.
+    #[tokio::test]
+    async fn repair_never_signs_what_only_the_relay_claims() {
+        for removed_signer in [false, true] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, peer_id) = ("a1b2c3d4e5f6", "c8d9e0f1a2b3");
+            let (removed_id, injected_id) = ("b7c8d9e0f1a2", "d9e0f1a2b3c4");
+            let self_secret =
+                DeviceSecret::from_bytes(sync.device_secret().unwrap().as_bytes().to_vec())
+                    .unwrap();
+            let (peer_secret, removed_secret, injected_secret) =
+                (DeviceSecret::generate(), DeviceSecret::generate(), DeviceSecret::generate());
+            let known = vec![
+                make_device_info(self_id, &self_secret, 1, "active"),
+                make_device_info(peer_id, &peer_secret, 1, "active"),
+                make_device_info(removed_id, &removed_secret, 1, "active"),
+            ];
+            let mut claimed = known.clone();
+            claimed.push(make_device_info(injected_id, &injected_secret, 1, "active"));
+            if removed_signer {
+                claimed[1].status = "revoked".to_string();
+            }
+            let relay = Arc::new(RevokeTestRelay::new(claimed, RevokeBehavior::Success));
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 1, 0);
+            seed_device_registry(&sync, "sync-1", &known);
+            let epoch_0_key: [u8; 32] =
+                sync.key_hierarchy().epoch_key(0).unwrap().try_into().unwrap();
+            sync.key_hierarchy_mut().store_epoch_key(1, zeroize::Zeroizing::new(vec![7u8; 32]));
+            let (signer_secret, signer_id) = if removed_signer {
+                (&removed_secret, removed_id)
+            } else {
+                (&peer_secret, peer_id)
+            };
+            relay.set_signed_registry(signed_registry_with_entries(
+                "sync-1",
+                signer_secret,
+                signer_id,
+                &known,
+                0,
+                &[(0, epoch_0_key)],
+            ));
+            {
+                let mut tx = sync.storage().begin_tx().unwrap();
+                tx.update_current_epoch("sync-1", 1).unwrap();
+                tx.update_last_imported_registry_version(
+                    "sync-1",
+                    SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            if removed_signer {
+                DeviceRegistryManager::revoke_device(sync.storage().as_ref(), "sync-1", removed_id)
+                    .unwrap();
+            }
+
+            sync.catch_up_epoch_keys().await.unwrap();
+
+            let snapshot = decode_served_registry(&relay, &self_secret, self_id);
+            assert!(
+                snapshot.entries.iter().all(|e| e.device_id != injected_id),
+                "removed_signer={removed_signer}: signed a device only the relay knows"
+            );
+            let peer = snapshot.entries.iter().find(|e| e.device_id == peer_id).unwrap();
+            assert_eq!(peer.status, "active");
+        }
+    }
+
+    /// Not knowing which registry is served is how a removal used to strand the
+    /// group, so find out before changing anything.
+    #[tokio::test]
+    async fn revoke_and_rekey_changes_nothing_when_the_registry_cannot_be_fetched() {
+        let mut sync = make_sync();
+        sync.initialize("test-password", &[1u8; 16]).unwrap();
+        let (self_id, target_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+        let target_secret = DeviceSecret::generate();
+        let devices = vec![
+            make_device_info(self_id, sync.device_secret().unwrap(), 0, "active"),
+            make_device_info(target_id, &target_secret, 0, "active"),
+        ];
+        let relay = Arc::new(RevokeTestRelay::new(devices, RevokeBehavior::Success));
+        sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+        seed_device_registry(&sync, "sync-1", &relay.devices());
+        relay.set_signed_registry_error(true);
+
+        assert!(sync.revoke_and_rekey(relay.clone(), target_id, false).await.is_err());
+
+        assert_eq!(relay.revoke_calls(), 0);
+        let target = sync.storage().get_device_record("sync-1", target_id).unwrap().unwrap();
+        assert_eq!(target.status, "active");
+        assert!(!sync.key_hierarchy().has_epoch_key(1));
+    }
+
+    /// The target may have rotated its signing key without this device hearing of
+    /// it. Removing it must still leave a registry the remaining devices accept.
+    #[tokio::test]
+    async fn revoke_and_rekey_replaces_a_registry_it_cannot_verify() {
+        let mut sync = make_sync();
+        sync.initialize("test-password", &[1u8; 16]).unwrap();
+        let (self_id, target_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+        let (target_secret, unknown_secret) = (DeviceSecret::generate(), DeviceSecret::generate());
+        let devices = vec![
+            make_device_info(self_id, sync.device_secret().unwrap(), 0, "active"),
+            make_device_info(target_id, &target_secret, 0, "active"),
+        ];
+        let relay = Arc::new(RevokeTestRelay::new(devices.clone(), RevokeBehavior::Success));
+        sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+        seed_device_registry(&sync, "sync-1", &relay.devices());
+        {
+            let mut tx = sync.storage().begin_tx().unwrap();
+            tx.update_current_epoch("sync-1", 0).unwrap();
+            tx.update_last_imported_registry_version("sync-1", 5).unwrap();
+            tx.commit().unwrap();
+        }
+        let epoch_0_key: [u8; 32] = sync.key_hierarchy().epoch_key(0).unwrap().try_into().unwrap();
+        relay.set_signed_registry(signed_registry_with_entries(
+            "sync-1",
+            &unknown_secret,
+            target_id,
+            &devices,
+            0,
+            &[(0, epoch_0_key)],
+        ));
+
+        sync.revoke_and_rekey(relay.clone(), target_id, false).await.unwrap();
+
+        let served = relay.get_signed_registry().await.unwrap().unwrap();
+        let snapshot = DeviceRegistryManager::verify_signed_registry_snapshot(
+            sync.storage().as_ref(),
+            "sync-1",
+            &served.artifact_blob,
+        )
+        .unwrap();
+        assert_eq!((snapshot.registry_version, snapshot.current_epoch), (6, 1));
+    }
+
+    /// The relay can answer "no registry", or serve an old one, whenever it
+    /// likes. Repair then publishes above every peer's baseline, so it must not
+    /// take the relay's word for who is revoked: peers would drop that device
+    /// and it would confirm its own removal.
+    #[tokio::test]
+    async fn repair_ignores_relay_revocations_without_a_current_registry() {
+        for served in ["none", "rolled back"] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, peer_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+            let peer_secret = DeviceSecret::generate();
+            let honest = vec![
+                make_device_info(self_id, sync.device_secret().unwrap(), 1, "active"),
+                make_device_info(peer_id, &peer_secret, 1, "active"),
+            ];
+            let mut claimed = honest.clone();
+            claimed[1].status = "revoked".into();
+            let relay = Arc::new(RevokeTestRelay::new(claimed, RevokeBehavior::Success));
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 1, 0);
+            sync.key_hierarchy_mut()
+                .store_epoch_key(1, zeroize::Zeroizing::new([7u8; 32].to_vec()));
+            seed_device_registry(&sync, "sync-1", &honest);
+            {
+                let mut tx = sync.storage().begin_tx().unwrap();
+                tx.update_current_epoch("sync-1", 1).unwrap();
+                tx.update_last_imported_registry_version("sync-1", 8).unwrap();
+                tx.commit().unwrap();
+            }
+            if served == "rolled back" {
+                let epoch_0_key: [u8; 32] =
+                    sync.key_hierarchy().epoch_key(0).unwrap().try_into().unwrap();
+                relay.set_signed_registry(signed_registry_with_entries(
+                    "sync-1",
+                    &peer_secret,
+                    peer_id,
+                    &honest,
+                    0,
+                    &[(0, epoch_0_key)],
+                ));
+            }
+
+            sync.catch_up_epoch_keys().await.unwrap();
+
+            let blob = relay.get_signed_registry().await.unwrap().unwrap().artifact_blob;
+            let snapshot = DeviceRegistryManager::verify_signed_registry_snapshot(
+                sync.storage().as_ref(),
+                "sync-1",
+                &blob,
+            )
+            .unwrap();
+            assert_eq!((snapshot.registry_version, snapshot.current_epoch), (9, 1), "{served}");
+            let peer = snapshot.entries.iter().find(|e| e.device_id == peer_id).unwrap();
+            assert_eq!(peer.status, "active", "{served}");
+        }
+    }
+
+    /// A device about to be removed is still trusted, so it can publish at the
+    /// highest version there is. That must not block its own removal, and nor
+    /// may a registry we cannot verify when we never accepted one before.
+    #[tokio::test]
+    async fn revoke_and_rekey_cannot_be_blocked_by_the_served_registry() {
+        for (served, baseline, expected) in [
+            (Some((i64::MAX, true)), Some(5), i64::MAX),
+            (Some((9, false)), None, SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING),
+            // Rolled back or missing: still clear what peers already accepted.
+            (Some((5, true)), Some(8), 9),
+            (None, Some(8), 9),
+        ] {
+            let mut sync = make_sync();
+            sync.initialize("test-password", &[1u8; 16]).unwrap();
+            let (self_id, target_id) = ("a1b2c3d4e5f6", "b7c8d9e0f1a2");
+            let (target_secret, unknown) = (DeviceSecret::generate(), DeviceSecret::generate());
+            let devices = vec![
+                make_device_info(self_id, sync.device_secret().unwrap(), 0, "active"),
+                make_device_info(target_id, &target_secret, 0, "active"),
+            ];
+            let relay = Arc::new(RevokeTestRelay::new(devices.clone(), RevokeBehavior::Success));
+            sync.configure_engine(relay.clone(), "sync-1".to_string(), self_id.to_string(), 0, 0);
+            seed_device_registry(&sync, "sync-1", &relay.devices());
+            {
+                let mut tx = sync.storage().begin_tx().unwrap();
+                tx.update_current_epoch("sync-1", 0).unwrap();
+                if let Some(version) = baseline {
+                    tx.update_last_imported_registry_version("sync-1", version).unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            if let Some((version, trusted)) = served {
+                let signer = if trusted { &target_secret } else { &unknown };
+                let pins =
+                    DeviceRegistryManager::list_devices(sync.storage().as_ref(), "sync-1").unwrap();
+                let entries = pins
+                    .iter()
+                    .map(|p| RegistrySnapshotEntry {
+                        sync_id: "sync-1".into(),
+                        device_id: p.device_id.clone(),
+                        ed25519_public_key: p.ed25519_public_key.clone(),
+                        x25519_public_key: p.x25519_public_key.clone(),
+                        ml_dsa_65_public_key: p.ml_dsa_65_public_key.clone(),
+                        ml_kem_768_public_key: p.ml_kem_768_public_key.clone(),
+                        x_wing_public_key: p.x_wing_public_key.clone(),
+                        status: p.status.clone(),
+                        ml_dsa_key_generation: p.ml_dsa_key_generation,
+                        remote_wipe: false,
+                    })
+                    .collect();
+                let hashes =
+                    PrismSync::build_epoch_key_hashes_for_registry(sync.key_hierarchy()).unwrap();
+                let blob =
+                    SignedRegistrySnapshot::new_with_epoch_binding(entries, version, 0, hashes)
+                        .sign_hybrid(
+                            &signer.ed25519_keypair(target_id).unwrap(),
+                            &signer.ml_dsa_65_keypair(target_id).unwrap(),
+                        );
+                relay.put_signed_registry(&blob).await.unwrap();
+            }
+
+            sync.revoke_and_rekey(relay.clone(), target_id, true).await.unwrap();
+
+            let blob = relay.get_signed_registry().await.unwrap().unwrap().artifact_blob;
+            let snapshot = DeviceRegistryManager::verify_signed_registry_snapshot(
+                sync.storage().as_ref(),
+                "sync-1",
+                &blob,
+            )
+            .unwrap();
+            assert_eq!(snapshot.registry_version, expected, "served={served:?}");
+            let target = snapshot.entries.iter().find(|e| e.device_id == target_id).unwrap();
+            assert_eq!((target.status.as_str(), target.remote_wipe), ("revoked", true));
+        }
+    }
+
     #[tokio::test]
     async fn revoke_and_rekey_skips_publish_when_local_tombstone_pin_fails() {
         // Realistic case: revoking a device that paired via another survivor and
@@ -7005,7 +7422,8 @@ mod tests {
 
     #[tokio::test]
     async fn repair_signed_registry_emits_explicit_revoked_entry_absorbing() {
-        // The epoch-repair publisher (the survivor backstop) emits EVERY listed
+        // When extending a verified registry that merely lags the epoch, the
+        // epoch-repair publisher (the survivor backstop) emits EVERY listed
         // device, forcing revoked status from either the relay list or the local
         // pin (revoked-absorbing).
         let mut sync = make_sync();
@@ -7047,12 +7465,22 @@ mod tests {
             make_device_info(relay_revoked_id, &relay_revoked_secret, 0, "revoked"),
             make_device_info(pin_revoked_id, &pin_revoked_secret, 0, "active"),
         ];
+        let epoch_0_key: [u8; 32] = sync.key_hierarchy().epoch_key(0).unwrap().try_into().unwrap();
+        relay.set_signed_registry(signed_registry_with_entries(
+            "sync-1",
+            &self_secret,
+            self_device_id,
+            &devices[..1],
+            0,
+            &[(0, epoch_0_key)],
+        ));
+        sync.key_hierarchy_mut().store_epoch_key(1, zeroize::Zeroizing::new([7u8; 32].to_vec()));
 
         sync.repair_signed_registry_epoch_if_needed(
             relay.as_ref(),
             "sync-1",
             self_device_id,
-            0,
+            1,
             &devices,
         )
         .await

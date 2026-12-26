@@ -517,6 +517,51 @@ impl DeviceRegistryManager {
         Ok(signed_version)
     }
 
+    /// Version of the served registry, for a publisher about to replace it.
+    ///
+    /// Normally the artifact must verify against a trusted pin. The exception is
+    /// a registry signed by a device that has since been revoked: removing the
+    /// device that approved this one leaves exactly that behind, and if it could
+    /// not be superseded this device could never publish or pair again.
+    ///
+    /// The exception is limited to artifacts at or below our own
+    /// `last_imported_registry_version`, so a revoked device cannot introduce
+    /// anything new. Only the version is returned: the replacement's contents
+    /// must come from local pins, never from this artifact.
+    pub fn served_registry_version(
+        storage: &dyn SyncStorage,
+        sync_id: &str,
+        artifact_blob: &[u8],
+    ) -> Result<i64> {
+        let error = match Self::verify_signed_registry_snapshot(storage, sync_id, artifact_blob) {
+            Ok(snapshot) => return Ok(snapshot.registry_version),
+            Err(error) => error,
+        };
+        let Some(accepted_version) =
+            storage.get_sync_metadata(sync_id)?.and_then(|m| m.last_imported_registry_version)
+        else {
+            return Err(error);
+        };
+        for device in storage.list_device_records(sync_id)? {
+            let Ok(ed_pk) = <[u8; 32]>::try_from(device.ed25519_public_key.as_slice()) else {
+                continue;
+            };
+            if device.status != "revoked" || device.ml_dsa_65_public_key.is_empty() {
+                continue;
+            }
+            if let Ok(snapshot) = SignedRegistrySnapshot::verify_and_decode_hybrid(
+                artifact_blob,
+                &ed_pk,
+                &device.ml_dsa_65_public_key,
+            ) {
+                if snapshot.registry_version <= accepted_version {
+                    return Ok(accepted_version);
+                }
+            }
+        }
+        Err(error)
+    }
+
     /// Verify a signed registry artifact against any locally known active
     /// device and return the decoded snapshot without importing it.
     pub fn verify_signed_registry_snapshot(

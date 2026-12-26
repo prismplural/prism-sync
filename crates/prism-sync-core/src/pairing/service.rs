@@ -980,9 +980,6 @@ impl PairingService {
             .get_signed_registry()
             .await
             .map_err(|e| CoreError::from_relay_with_context(Some("fetching signed registry"), e))?;
-        let next_registry_version = next_pairing_registry_version(
-            current_signed_registry.as_ref().map(|response| response.registry_version),
-        );
 
         let current_device =
             devices.iter().find(|device| device.device_id == device_id).ok_or_else(|| {
@@ -1059,6 +1056,7 @@ impl PairingService {
         // new epoch key wrapped to an attacker key. Source: the relay's latest
         // signed registry, hybrid-verified against locally-pinned records (None
         // → no existing peers, i.e. a first pairing).
+        let mut verified_version = None;
         let verified_existing: std::collections::HashMap<String, RegistrySnapshotEntry> =
             match current_signed_registry.as_ref() {
                 Some(response) => {
@@ -1072,6 +1070,7 @@ impl PairingService {
                             "failed to verify relay signed registry while authoring pairing snapshot: {e}"
                         ))
                     })?;
+                    verified_version = Some(verified.registry_version);
                     verified
                         .entries
                         .into_iter()
@@ -1081,6 +1080,9 @@ impl PairingService {
                 }
                 None => std::collections::HashMap::new(),
             };
+
+        let next_registry_version =
+            crate::registry_publish::next_registry_version(storage, &sync_id, verified_version)?;
 
         let joiner_device_id = ceremony.joiner_device_id().to_string();
         // Author existing-device entries directly from the verified set, never
@@ -1531,13 +1533,6 @@ fn build_epoch_key_hashes(
         out.insert(epoch, compute_epoch_key_hash(key));
     }
     Ok(out)
-}
-
-fn next_pairing_registry_version(relay_registry_version: Option<i64>) -> i64 {
-    relay_registry_version
-        .map(|version| version + 1)
-        .unwrap_or(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING)
-        .max(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING)
 }
 
 fn verify_bundle_epoch_anchor(
@@ -5519,19 +5514,6 @@ mod tests {
     // External integration tests in `tests/consumer_api.rs` and
     // `tests/pairing_failures.rs` also exercise the legacy flow for
     // backwards compatibility and are kept intact.
-
-    #[test]
-    fn next_pairing_registry_version_advances_relay_version() {
-        assert_eq!(next_pairing_registry_version(Some(4)), 5);
-    }
-
-    #[test]
-    fn next_pairing_registry_version_uses_floor_without_registry() {
-        assert_eq!(
-            next_pairing_registry_version(None),
-            SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING
-        );
-    }
 
     /// Unit test for the helper itself: post-revoke / post-rekey flows
     /// persist `epoch_key_{N}` to the secure store, but a freshly-unlocked

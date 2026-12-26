@@ -100,6 +100,32 @@ pub fn ratchet_last_imported_registry_version(
     Ok(())
 }
 
+/// The version to publish a replacement registry at: one above both
+/// `verified_version` (the served artifact, if this device could verify it) and
+/// our own freshness baseline, since peers reject anything older than what they
+/// last accepted.
+///
+/// Never pass the relay's own counter: it is unauthenticated, and signing a
+/// number it chose would let it push every device to the limit.
+///
+/// At the limit the version repeats instead of failing, so that a device cannot
+/// block its own removal by publishing the highest one. The removed device still
+/// confirms its removal at an equal version, but peers refuse to import changed
+/// records at one, so such a group can no longer pair or rotate keys.
+pub fn next_registry_version(
+    storage: &dyn SyncStorage,
+    sync_id: &str,
+    verified_version: Option<i64>,
+) -> Result<i64> {
+    let baseline =
+        storage.get_sync_metadata(sync_id)?.and_then(|m| m.last_imported_registry_version);
+    Ok(verified_version
+        .max(baseline)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING))
+}
+
 /// Build an unsigned [`SignedRegistrySnapshot`] from this device's locally
 /// pinned device records, with epoch binding for `epoch`.
 ///
@@ -337,6 +363,22 @@ mod tests {
             h.store_epoch_key(epoch, Zeroizing::new(vec![7u8; 32]));
         }
         h
+    }
+
+    #[test]
+    fn next_version_clears_both_the_served_registry_and_our_baseline() {
+        for (baseline, verified, expected) in [
+            (None, None, SIGNED_REGISTRY_VERSION_MIN_WITH_EPOCH_BINDING),
+            (None, Some(7), 8),
+            (Some(4), None, 5),
+            (Some(4), Some(7), 8),
+            (Some(9), Some(7), 10),
+            (Some(4), Some(i64::MAX), i64::MAX),
+        ] {
+            let storage = in_memory();
+            seed_metadata(&storage, baseline);
+            assert_eq!(next_registry_version(&storage, SYNC_ID, verified).unwrap(), expected);
+        }
     }
 
     // ── ratchet monotonicity ──

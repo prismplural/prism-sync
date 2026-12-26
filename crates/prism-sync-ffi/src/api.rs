@@ -6751,15 +6751,6 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
     .await;
 
     let new_gen = current_gen + 1;
-    let last_imported_registry_version = {
-        let sid = sync_id.clone();
-        let storage = storage.clone();
-        tokio::task::spawn_blocking(move || storage.get_sync_metadata(&sid))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?
-            .and_then(|meta| meta.last_imported_registry_version)
-    };
     let current_epoch = {
         let sid = sync_id.clone();
         let storage = storage.clone();
@@ -6770,13 +6761,37 @@ pub async fn rotate_ml_dsa_key(handle: &PrismSyncHandle) -> Result<String, Strin
             .map(|meta| meta.current_epoch.max(0) as u32)
             .unwrap_or(0)
     };
-    let relay_registry_version =
-        relay.get_signed_registry().await.ok().flatten().map(|response| response.registry_version);
-    let next_registry_version = next_registry_snapshot_version(
-        relay_registry_version,
-        last_imported_registry_version,
-        current_gen,
-    );
+    // Only a verified version counts: the relay's own counter is unauthenticated.
+    // A failed fetch is retryable, so stop before publishing blind. A registry
+    // that does not verify is not an error: after a rotation it is usually our
+    // own previous one, signed with the key we have since replaced.
+    let served_registry = relay
+        .get_signed_registry()
+        .await
+        .map_err(|e| format!("failed to fetch signed registry before rotation: {e}"))?;
+    let next_registry_version = {
+        let sid = sync_id.clone();
+        let storage = storage.clone();
+        tokio::task::spawn_blocking(move || {
+            let verified_version = served_registry.and_then(|response| {
+                DeviceRegistryManager::verify_signed_registry_snapshot(
+                    storage.as_ref(),
+                    &sid,
+                    &response.artifact_blob,
+                )
+                .ok()
+                .map(|snapshot| snapshot.registry_version)
+            });
+            prism_sync_core::registry_publish::next_registry_version(
+                storage.as_ref(),
+                &sid,
+                verified_version,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+    };
 
     // 3. Create continuity proof (cross-signed by old and new ML-DSA keys)
     let proof = prism_sync_crypto::pq::continuity_proof::MlDsaContinuityProof::create(
@@ -7227,27 +7242,6 @@ async fn reconcile_ml_dsa_rotation_commit(
             false
         }
     }
-}
-
-fn next_registry_snapshot_version(
-    relay_registry_version: Option<i64>,
-    last_imported_registry_version: Option<i64>,
-    current_ml_dsa_generation: u32,
-) -> i64 {
-    // Registry version tracks global device-registry state, not this device's
-    // ML-DSA generation. Prefer the newest registry version we know about, and
-    // only use the local generation as a fallback monotonic floor when no
-    // signed registry artifact has been observed yet.
-    [
-        relay_registry_version,
-        last_imported_registry_version,
-        Some(i64::from(current_ml_dsa_generation)),
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(0)
-        + 1
 }
 
 fn build_epoch_key_hashes_for_registry(
@@ -8531,21 +8525,6 @@ mod tests {
         assert!(mutex.is_poisoned());
         let guard = lock_or_recover(&mutex);
         assert_eq!(*guard, 42);
-    }
-
-    #[test]
-    fn next_registry_snapshot_version_prefers_relay_registry_state() {
-        assert_eq!(next_registry_snapshot_version(Some(10), Some(7), 1), 11);
-    }
-
-    #[test]
-    fn next_registry_snapshot_version_falls_back_to_local_metadata() {
-        assert_eq!(next_registry_snapshot_version(None, Some(4), 1), 5);
-    }
-
-    #[test]
-    fn next_registry_snapshot_version_uses_generation_only_as_floor() {
-        assert_eq!(next_registry_snapshot_version(None, None, 3), 4);
     }
 
     #[tokio::test]
