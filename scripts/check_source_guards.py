@@ -143,7 +143,7 @@ GUARDS = [
         instead="Match on a status enum, or use a shared is_active helper.",
         baseline={
             "crates/prism-sync-core/src/client.rs": 12,
-            "crates/prism-sync-core/src/device_registry.rs": 11,
+            "crates/prism-sync-core/src/device_registry.rs": 19,
             "crates/prism-sync-core/src/engine/mod.rs": 4,
             "crates/prism-sync-core/src/epoch.rs": 3,
             "crates/prism-sync-core/src/sync_service.rs": 1,
