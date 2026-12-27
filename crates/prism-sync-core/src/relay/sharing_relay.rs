@@ -125,7 +125,7 @@ impl ServerSharingRelay {
         signing_key: SigningKey,
         ml_dsa_signing_key: prism_sync_crypto::DevicePqSigningKey,
     ) -> Result<Self, String> {
-        if !base_url.starts_with("https://") && !base_url.starts_with("http://localhost") {
+        if !base_url.starts_with("https://") && !super::is_loopback_http_url(&base_url) {
             return Err(format!(
                 "ServerSharingRelay requires an HTTPS URL (got: {base_url:?}). \
                  Use http://localhost only for local development."

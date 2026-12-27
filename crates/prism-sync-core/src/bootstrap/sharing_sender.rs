@@ -35,7 +35,6 @@ pub struct SharingSender {
 }
 
 /// Result of a successful sharing-init operation.
-#[derive(Debug)]
 pub struct SharingInitResult {
     /// The derived pairwise secret (32 bytes).
     pub pairwise_secret: Zeroizing<Vec<u8>>,
@@ -43,6 +42,17 @@ pub struct SharingInitResult {
     pub init_id: String,
     /// The recipient's identity bundle.
     pub recipient_identity: SharingIdentityBundle,
+}
+
+// Hand-written so the pairwise secret can never reach a log line.
+impl std::fmt::Debug for SharingInitResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharingInitResult")
+            .field("pairwise_secret", &"[REDACTED]")
+            .field("init_id", &self.init_id)
+            .field("recipient_identity", &self.recipient_identity)
+            .finish()
+    }
 }
 
 impl SharingSender {

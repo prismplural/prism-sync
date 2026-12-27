@@ -413,7 +413,7 @@ pub struct SharingInitPayload {
 // ── SharingRelationship ────────────────────────────────────────────────────
 
 /// Persisted state of an established sharing relationship.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SharingRelationship {
     pub peer_sharing_id: String,
     pub peer_display_name: String,
@@ -425,6 +425,22 @@ pub struct SharingRelationship {
     pub is_verified: bool,
     pub init_id: String,
     pub established_at: i64,
+}
+
+// Hand-written so the pairwise secret can never reach a log line.
+impl std::fmt::Debug for SharingRelationship {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharingRelationship")
+            .field("peer_sharing_id", &self.peer_sharing_id)
+            .field("peer_display_name", &self.peer_display_name)
+            .field("pairwise_secret", &"[REDACTED]")
+            .field("offered_scopes", &self.offered_scopes)
+            .field("granted_scopes", &self.granted_scopes)
+            .field("is_verified", &self.is_verified)
+            .field("init_id", &self.init_id)
+            .field("established_at", &self.established_at)
+            .finish_non_exhaustive()
+    }
 }
 
 // ── Binary helpers ─────────────────────────────────────────────────────────

@@ -369,7 +369,7 @@ impl PairingPublicKeys {
 
 /// All credentials a joiner needs to enter a sync group, sent encrypted
 /// inside an [`EncryptedEnvelope`](super::EncryptedEnvelope).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredentialBundle {
     pub sync_id: String,
     pub relay_url: String,
@@ -394,6 +394,27 @@ pub struct CredentialBundle {
     pub inviter_ml_dsa_65_pk: Vec<u8>,
     pub registry_approval_signature: Option<String>,
     pub registration_token: Option<String>,
+}
+
+// Hand-written so the mnemonic, wrapped DEK, epoch keys and registration
+// token can never reach a log line through `{:?}`.
+impl std::fmt::Debug for CredentialBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialBundle")
+            .field("sync_id", &self.sync_id)
+            .field("relay_url", &self.relay_url)
+            .field("mnemonic", &"[REDACTED]")
+            .field("wrapped_dek", &"[REDACTED]")
+            .field("salt", &"[REDACTED]")
+            .field("current_epoch", &self.current_epoch)
+            .field("epoch_key", &"[REDACTED]")
+            .field("epoch_keys", &format_args!("[REDACTED; {} epochs]", self.epoch_keys.len()))
+            .field("signed_keyring_len", &self.signed_keyring.len())
+            .field("inviter_device_id", &self.inviter_device_id)
+            .field("registry_approval_signature", &self.registry_approval_signature.is_some())
+            .field("registration_token", &self.registration_token.as_ref().map(|_| "[REDACTED]"))
+            .finish_non_exhaustive()
+    }
 }
 
 // ── JoinerBundle ────────────────────────────────────────────────────────────

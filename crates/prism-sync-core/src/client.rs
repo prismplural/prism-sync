@@ -582,10 +582,13 @@ impl PrismSync {
         // `CoreError::MissingEpochKey { epoch: N }` as soon as the engine
         // encountered a batch at the rotated epoch, with no preflight path
         // to fill in the missing key first.
-        // Ignoring the return value is intentional — the method already
-        // logs and swallows transient relay/crypto failures so a bad
-        // network doesn't block the actual sync.
-        let _ = self.catch_up_epoch_keys().await;
+        // A failure here must not block the sync: the method already logs
+        // and swallows transient relay/crypto failures. Anything it does
+        // return is logged rather than dropped, so a recovery that silently
+        // stopped working is visible.
+        if let Err(e) = self.catch_up_epoch_keys().await {
+            tracing::warn!(error = %e, "catch_up_epoch_keys failed; continuing with sync");
+        }
 
         let signing_key = self.device_signing_key.as_ref().ok_or_else(|| {
             CoreError::Engine(

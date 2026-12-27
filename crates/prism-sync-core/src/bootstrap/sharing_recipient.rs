@@ -36,7 +36,6 @@ pub struct SharingRecipient {
 }
 
 /// Result of processing a sharing-init message.
-#[derive(Debug)]
 pub struct ProcessedSharingInit {
     /// The derived pairwise secret (32 bytes).
     pub pairwise_secret: Zeroizing<Vec<u8>>,
@@ -48,6 +47,19 @@ pub struct ProcessedSharingInit {
     pub offered_scopes: Vec<String>,
     /// The unique init_id for this sharing-init.
     pub init_id: String,
+}
+
+// Hand-written so the pairwise secret can never reach a log line.
+impl std::fmt::Debug for ProcessedSharingInit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessedSharingInit")
+            .field("pairwise_secret", &"[REDACTED]")
+            .field("sender_identity", &self.sender_identity)
+            .field("display_name", &self.display_name)
+            .field("offered_scopes", &self.offered_scopes)
+            .field("init_id", &self.init_id)
+            .finish()
+    }
 }
 
 impl SharingRecipient {

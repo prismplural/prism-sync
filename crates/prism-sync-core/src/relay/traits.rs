@@ -256,11 +256,21 @@ pub struct RegistrationNonceResponse {
 }
 
 /// Registration response with device session token.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct RegisterResponse {
     pub device_session_token: String,
     #[serde(default)]
     pub min_signature_version: Option<u8>,
+}
+
+// Hand-written so the session token can never reach a log line.
+impl std::fmt::Debug for RegisterResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisterResponse")
+            .field("device_session_token", &"[REDACTED]")
+            .field("min_signature_version", &self.min_signature_version)
+            .finish()
+    }
 }
 
 /// Response from pulling changes.

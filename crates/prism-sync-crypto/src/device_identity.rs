@@ -73,7 +73,7 @@ impl DeviceSecret {
             .map_err(|_| CryptoError::KdfFailed("ML-DSA seed length mismatch".into()))?;
         let signing_key = ml_dsa::ExpandedSigningKey::<MlDsa65>::from_seed(&seed_arr);
         seed_arr.zeroize();
-        Ok(DevicePqSigningKey { signing_key })
+        Ok(DevicePqSigningKey { signing_key: Box::new(signing_key) })
     }
 
     /// Derive ML-KEM-768 key encapsulation keypair.
@@ -168,8 +168,13 @@ impl DeviceExchangeKey {
 
 /// ML-DSA-65 signing key for post-quantum signatures.
 /// Uses `ExpandedSigningKey` which implements `ZeroizeOnDrop` for secret material.
+///
+/// The expanded key is tens of kilobytes, so it is boxed: a caller that keeps
+/// this value alive across an `.await` then stores a pointer in its future
+/// instead of the whole key. Inline, those futures overflowed the tokio
+/// worker stack on Android.
 pub struct DevicePqSigningKey {
-    signing_key: ml_dsa::ExpandedSigningKey<MlDsa65>,
+    signing_key: Box<ml_dsa::ExpandedSigningKey<MlDsa65>>,
 }
 
 impl DevicePqSigningKey {

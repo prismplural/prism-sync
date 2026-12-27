@@ -178,7 +178,7 @@ impl ServerPairingRelay {
     /// Returns an error if the URL does not use HTTPS (except `http://localhost`
     /// for local development).
     pub fn new(relay_url: String) -> Result<Self, String> {
-        if !relay_url.starts_with("https://") && !relay_url.starts_with("http://localhost") {
+        if !relay_url.starts_with("https://") && !super::is_loopback_http_url(&relay_url) {
             return Err(format!(
                 "PairingRelay requires HTTPS (got: {relay_url:?}). \
                  http://localhost allowed for local development only."
