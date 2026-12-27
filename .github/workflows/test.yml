@@ -17,6 +17,43 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo check --workspace --locked --all-targets
 
+  lint:
+    name: Format, clippy and source guards
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@just
+      # Pinned so a new stable release cannot fail the build with new lints,
+      # and so the clippy ratchet baseline stays comparable.
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: prism-sync-lint
+      - run: just lint-ci
+
+  dependencies:
+    name: Dependency licences, bans and sources
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check bans licenses sources
+
+  # Reported but not blocking until the open advisories in Cargo.lock are
+  # cleared; then fold `advisories` into the job above.
+  advisories:
+    name: Dependency advisories (not blocking yet)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
   production:
     name: Default production build
     runs-on: ubuntu-24.04

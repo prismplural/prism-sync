@@ -34,6 +34,17 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Regex-level guards for code shapes that have shipped bugs before.
+guards:
+    python3 scripts/check_source_guards.py
+
+# Stricter clippy lints with existing hits; fails only when a file gains hits.
+clippy-ratchet:
+    python3 scripts/check_clippy_ratchet.py
+
+# Everything the CI lint job runs.
+lint-ci: fmt-check lint guards clippy-ratchet
+
 build:
     cargo build --workspace
 

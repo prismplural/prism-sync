@@ -144,6 +144,12 @@ pedantic = { level = "allow", priority = -1 }
 unwrap_used = "allow"
 expect_used = "allow"
 too_many_arguments = "allow"
+# Leftover-debugging and footgun lints with no hits today; kept fatal so they
+# stay that way.
+dbg_macro = "warn"
+todo = "warn"
+mem_forget = "warn"
+let_underscore_future = "warn"
 
 [workspace.lints.rust]
 unreachable_pub = "warn"

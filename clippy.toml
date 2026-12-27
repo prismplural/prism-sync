@@ -1,0 +1,9 @@
+# Clippy configuration for the workspace. Lint levels live in Cargo.toml
+# under [workspace.lints]; this file only supplies lint parameters.
+
+# Futures above this size (bytes) are reported by clippy::large_futures, which
+# scripts/check_clippy_ratchet.py enforces as a ratchet. Post-quantum keys held
+# inline across an .await once produced ~70 KB futures that overflowed the
+# tokio worker stack on Android (cc3991c); DevicePqSigningKey is boxed now, and
+# this keeps any new oversized future from slipping in.
+future-size-threshold = 16384
