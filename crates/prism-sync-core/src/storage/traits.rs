@@ -218,6 +218,17 @@ pub trait SyncStorage: Send + Sync {
         Ok(vec![])
     }
 
+    /// List (table, entity_id) pairs for soft-deleted entities that still have
+    /// other field data, but whose delete op has neither an applied_ops row nor
+    /// a pending push. Default: empty (no-op).
+    fn list_unrecorded_tombstones(
+        &self,
+        _sync_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(vec![])
+    }
+
     /// Export all sync state as a snapshot blob (JSON, then zstd-compressed).
     /// Contains field_versions, device_registry, applied_ops, and sync_metadata.
     fn export_snapshot(&self, sync_id: &str) -> Result<Vec<u8>>;
@@ -653,6 +664,18 @@ pub trait SyncStorageTx {
         _sync_id: &str,
         _below_seq: i64,
         _limit: usize,
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Delete the applied_ops row of the op that tombstoned an entity, which is
+    /// what makes the tombstone prunable. Used to mark a tombstone as done.
+    /// Returns the number of rows deleted. Default: 0 (no-op).
+    fn delete_tombstone_applied_op(
+        &mut self,
+        _sync_id: &str,
+        _table: &str,
+        _entity_id: &str,
     ) -> Result<usize> {
         Ok(0)
     }

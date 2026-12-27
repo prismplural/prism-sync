@@ -184,7 +184,9 @@ A full sync cycle (`SyncEngine::sync`) executes two phases:
    d. Compute SHA-256 payload hash of plaintext
    e. Build SignedBatchEnvelope with hybrid signatures (Ed25519 + ML-DSA-65)
    f. relay.push_changes(envelope)
-   g. On success: delete pending_ops for this batch in a transaction
+   g. On success: delete pending_ops for this batch in a transaction, and record
+      its deletes in applied_ops at the returned server_seq (own batches are
+      skipped on pull, and the pruner needs that seq)
    h. Update last_pushed_server_seq
 ```
 
@@ -198,9 +200,14 @@ A full sync cycle (`SyncEngine::sync`) executes two phases:
 2. If min_acked_seq > 0 (returned in pull response):
    a. TombstonePruner::prune() — async, bounded to 1000 rows/pass
    b. Phase 1: Hard-delete tombstoned entities from consumer storage
-   c. Phase 1b: Batch-delete field_versions in a single transaction
-   d. Phase 2: Delete applied_ops with server_seq < min_acked_seq
+   c. Phase 1b: Batch-delete field_versions, and the delete's applied_ops row,
+      in a single transaction
+   d. Phase 2: Delete applied_ops with server_seq < min_acked_seq, only once
+      Phase 1 has no further full page of tombstones
    e. Report pruned count in SyncResult
+3. If this cycle reached the relay's head and min_acked_seq covers it, also prune
+   tombstones with no applied_ops row and no pending push (deletes made before
+   their seq was recorded, or imported with a snapshot), up to 1000 per cycle
 ```
 
 ### Post-sync

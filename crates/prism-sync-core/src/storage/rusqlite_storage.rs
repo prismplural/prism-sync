@@ -575,6 +575,33 @@ fn query_list_prunable_tombstones(
     Ok(result)
 }
 
+fn query_list_unrecorded_tombstones(
+    conn: &Connection,
+    sync_id: &str,
+    limit: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT fv.entity_table, fv.entity_id \
+             FROM field_versions fv \
+             WHERE fv.sync_id = ?1 \
+               AND fv.field_name = 'is_deleted' \
+               AND fv.winning_encoded_value = 'true' \
+               AND EXISTS (SELECT 1 FROM field_versions other \
+                           WHERE other.sync_id = fv.sync_id \
+                             AND other.entity_table = fv.entity_table \
+                             AND other.entity_id = fv.entity_id \
+                             AND other.field_name <> 'is_deleted') \
+               AND NOT EXISTS (SELECT 1 FROM applied_ops ao WHERE ao.op_id = fv.winning_op_id) \
+               AND NOT EXISTS (SELECT 1 FROM pending_ops po WHERE po.op_id = fv.winning_op_id) \
+             LIMIT ?2",
+    )?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(params![sync_id, limit], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
 // ── Write helpers (used by SyncStorageTx) ──
 
 fn exec_upsert_sync_metadata(conn: &Connection, meta: &SyncMetadata) -> Result<()> {
@@ -1228,6 +1255,26 @@ fn exec_delete_applied_ops_below_seq(
                LIMIT ?3 \
              )",
         params![sync_id, below_seq, limit as i64],
+    )?;
+    Ok(affected)
+}
+
+fn exec_delete_tombstone_applied_op(
+    conn: &Connection,
+    sync_id: &str,
+    table: &str,
+    entity_id: &str,
+) -> Result<usize> {
+    let affected = conn.execute(
+        "DELETE FROM applied_ops \
+         WHERE op_id IN ( \
+             SELECT winning_op_id FROM field_versions \
+             WHERE sync_id = ?1 \
+               AND entity_table = ?2 \
+               AND entity_id = ?3 \
+               AND field_name = 'is_deleted' \
+         )",
+        params![sync_id, table, entity_id],
     )?;
     Ok(affected)
 }
@@ -2051,6 +2098,15 @@ impl SyncStorage for RusqliteSyncStorage {
         query_list_prunable_tombstones(&conn, sync_id, below_seq, limit)
     }
 
+    fn list_unrecorded_tombstones(
+        &self,
+        sync_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("mutex poisoned");
+        query_list_unrecorded_tombstones(&conn, sync_id, limit)
+    }
+
     fn export_snapshot(&self, sync_id: &str) -> Result<Vec<u8>> {
         let conn = self.conn.lock().expect("mutex poisoned");
         query_export_snapshot(&conn, sync_id)
@@ -2450,6 +2506,15 @@ impl SyncStorageTx for RusqliteTx<'_> {
         limit: usize,
     ) -> Result<usize> {
         exec_delete_applied_ops_below_seq(&self.conn, sync_id, below_seq, limit)
+    }
+
+    fn delete_tombstone_applied_op(
+        &mut self,
+        sync_id: &str,
+        table: &str,
+        entity_id: &str,
+    ) -> Result<usize> {
+        exec_delete_tombstone_applied_op(&self.conn, sync_id, table, entity_id)
     }
 
     fn delete_field_versions_for_entity(

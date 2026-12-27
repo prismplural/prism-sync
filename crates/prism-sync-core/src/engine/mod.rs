@@ -272,6 +272,9 @@ struct PullPhaseResult {
     /// of across the mandated 8 sync cycles / 24h. One stall = one
     /// attempt per cycle.
     stalled: bool,
+    /// `true` when paging ended because the relay had nothing further.
+    /// Decided by the paging loop; a single page always reports `false`.
+    reached_head: bool,
     /// `true` when this page observed a relay log-lineage change (new token
     /// or a `cursor_ahead_of_log` recovery). The cursor has been reset to 0 and
     /// the cycle re-pulls from the start of the new lineage. Telemetry-only.
@@ -516,6 +519,7 @@ impl SyncEngine {
             Err(e) => Err(e),
         };
         let min_acked_seq;
+        let everyone_caught_up;
         match pull_result {
             Ok(pr) => {
                 result.pulled = pr.pulled;
@@ -538,6 +542,13 @@ impl SyncEngine {
                 // the repair defers to a later validated cycle rather than
                 // arming on an unproven clock.
                 let acked_cursor = self.local_pull_cursor(sync_id).await.unwrap_or(0);
+                // The relay reads the page and `min_acked_seq` together, so this
+                // means every active device has everything pushed until then,
+                // including each batch this device pushed in earlier cycles.
+                everyone_caught_up = pr.reached_head
+                    && !pr.log_regressed
+                    && acked_cursor > 0
+                    && min_acked_seq.is_some_and(|min| min >= acked_cursor);
                 if acked_cursor > 0 {
                     match self.relay.ack(acked_cursor).await {
                         Ok(()) => result.signed_exchange_validated = true,
@@ -585,6 +596,32 @@ impl SyncEngine {
                     }
                     Err(e) => tracing::warn!("prune failed (non-fatal): {e}"),
                 }
+            }
+        }
+
+        if everyone_caught_up {
+            match TombstonePruner::prune_unrecorded(
+                self.storage.clone(),
+                &self.entities,
+                sync_id,
+                1000,
+            )
+            .await
+            {
+                Ok(pr) => {
+                    let pruned = (pr.applied_ops_pruned
+                        + pr.entities_hard_deleted
+                        + pr.field_versions_pruned) as u64;
+                    result.pruned += pruned;
+                    if pruned > 0 {
+                        tracing::info!(
+                            tombstones = pr.entities_hard_deleted,
+                            field_versions = pr.field_versions_pruned,
+                            "pruned unrecorded tombstones"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!("unrecorded tombstone prune failed (non-fatal): {e}"),
             }
         }
 
@@ -801,6 +838,7 @@ impl SyncEngine {
         let pull_start = Instant::now();
         let mut pages = 0usize;
         let mut stalled: bool;
+        let mut reached_head = false;
 
         // Lineage telemetry + recovery bound. `log_regressed` is sticky for the cycle
         // (set once a lineage change is observed). `consecutive_regressions` caps
@@ -882,6 +920,7 @@ impl SyncEngine {
             }
             // Empty page: nothing new on the relay → done.
             if page_len == 0 {
+                reached_head = true;
                 break;
             }
             pages += 1;
@@ -889,6 +928,7 @@ impl SyncEngine {
             // we've reached head. (`max_server_seq` is only the page max, so a
             // seq comparison can't detect this — the page length does.)
             if (page_len as i64) < page_limit {
+                reached_head = true;
                 break;
             }
             // Per-cycle budget: bound one cycle so a huge backlog can't
@@ -911,6 +951,7 @@ impl SyncEngine {
             max_server_seq,
             min_acked_seq,
             stalled,
+            reached_head,
             log_regressed,
         })
     }
@@ -981,6 +1022,7 @@ impl SyncEngine {
                     max_server_seq: 0,
                     min_acked_seq: pull_response.min_acked_seq,
                     stalled: false,
+                    reached_head: false,
                     log_regressed: true,
                 },
                 0,
@@ -1000,6 +1042,7 @@ impl SyncEngine {
                     max_server_seq,
                     min_acked_seq,
                     stalled: false,
+                    reached_head: false,
                     log_regressed: false,
                 },
                 0,
@@ -1436,6 +1479,7 @@ impl SyncEngine {
                 max_server_seq,
                 min_acked_seq,
                 stalled,
+                reached_head: false,
                 log_regressed: false,
             },
             page_len,
@@ -3321,7 +3365,24 @@ impl SyncEngine {
             // Push to relay
             let outgoing = OutgoingBatch { batch_id: batch_id.clone(), envelope };
             match self.relay.push_changes(outgoing).await {
-                Ok(_) => {
+                Ok(server_seq) => {
+                    // Our own batches are skipped on pull, so this is the only
+                    // place to record where our deletes landed. Without that the
+                    // pruner can't tell when every device has confirmed them.
+                    // (0 means the relay didn't report a sequence.)
+                    let applied_deletes: Vec<AppliedOp> = changes
+                        .iter()
+                        .filter(|op| op.is_delete && server_seq > 0)
+                        .map(|op| AppliedOp {
+                            op_id: op.op_id.clone(),
+                            sync_id: sync_id.to_string(),
+                            epoch: op.epoch,
+                            device_id: op.device_id.clone(),
+                            client_hlc: op.client_hlc.clone(),
+                            server_seq,
+                            applied_at: chrono::Utc::now(),
+                        })
+                        .collect();
                     // Mark batch as pushed
                     let storage = self.storage.clone();
                     let bid = batch_id.clone();
@@ -3330,6 +3391,9 @@ impl SyncEngine {
                         let mut tx = storage.begin_tx()?;
                         tx.mark_batch_pushed(&bid)?;
                         tx.delete_pushed_ops(&sid, &bid)?;
+                        for op in &applied_deletes {
+                            tx.insert_applied_op(op)?;
+                        }
                         tx.commit()?;
                         Ok::<_, CoreError>(())
                     })
